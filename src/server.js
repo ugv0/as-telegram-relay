@@ -11,6 +11,7 @@ import { StringSession } from "telegram/sessions/index.js";
 import { NewMessage } from "telegram/events/index.js";
 import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestWaWebVersion, fetchLatestBaileysVersion, Browsers } from "@whiskeysockets/baileys";
 import QRCode from "qrcode";
+import sharp from "sharp";
 import pino from "pino";
 import { loadEncryptedVault } from "../scripts/vault.mjs";
 
@@ -731,8 +732,74 @@ app.get("/api/wa/status", (req, res) => {
   });
 });
 
+function escapeSvgText(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+async function buildOtpCardImage({ code, phone, username }) {
+  const safeCode = escapeSvgText(code);
+  const safePhone = escapeSvgText(`+${phone}`);
+  const accountLabel = username ? `@${String(username).replace(/^@/, "")}` : safePhone;
+  const safeAccount = escapeSvgText(accountLabel.slice(0, 24));
+  const issuedTime = escapeSvgText(
+    new Date().toLocaleTimeString("en-US", { hour: "2-digit", minute: "2-digit", hour12: true, timeZone: "UTC" }) + " UTC"
+  );
+
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="900" height="520" viewBox="0 0 900 520">
+  <defs>
+    <radialGradient id="topGlow" cx="50%" cy="0%" r="75%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="cardBg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#111114"/>
+      <stop offset="100%" stop-color="#08080a"/>
+    </linearGradient>
+  </defs>
+  <rect width="900" height="520" fill="#000000"/>
+  <rect width="900" height="520" fill="url(#topGlow)"/>
+  <rect x="44" y="38" width="812" height="444" rx="30" fill="url(#cardBg)" stroke="#26262b" stroke-width="1.5"/>
+
+  <rect x="82" y="72" width="44" height="44" rx="13" fill="#18181d" stroke="#2c2c32" stroke-width="1.2"/>
+  <path d="M104 83 L115 88 V97 C115 104 110 109 104 111 C98 109 93 104 93 97 V88 Z" fill="none" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/>
+  <text x="142" y="95" fill="#ffffff" font-family="DejaVu Sans, Liberation Sans, Arial, sans-serif" font-size="22" font-weight="700">AS Cloud</text>
+  <text x="142" y="114" fill="#8e8e93" font-family="DejaVu Sans, Liberation Sans, Arial, sans-serif" font-size="13" font-weight="500">Account Security</text>
+
+  <rect x="684" y="78" width="134" height="30" rx="15" fill="#162b1d" stroke="#255436" stroke-width="1"/>
+  <circle cx="702" cy="93" r="4" fill="#34c759"/>
+  <text x="714" y="98" fill="#4ade80" font-family="DejaVu Sans, Liberation Sans, Arial, sans-serif" font-size="12" font-weight="700" letter-spacing="0.8">VERIFIED OTP</text>
+
+  <text x="450" y="170" text-anchor="middle" fill="#a1a1aa" font-family="DejaVu Sans, Liberation Sans, Arial, sans-serif" font-size="15" font-weight="500">One-Time Verification Code</text>
+
+  <rect x="130" y="192" width="640" height="114" rx="22" fill="#16161b" stroke="#2d2d35" stroke-width="1.5"/>
+  <text x="450" y="268" text-anchor="middle" fill="#ffffff" font-family="DejaVu Sans Mono, Liberation Mono, monospace" font-size="62" font-weight="700" letter-spacing="14">${safeCode}</text>
+
+  <rect x="82" y="336" width="236" height="68" rx="16" fill="#111115" stroke="#222228" stroke-width="1"/>
+  <text x="102" y="361" fill="#71717a" font-family="DejaVu Sans, Liberation Sans, Arial, sans-serif" font-size="11" font-weight="600" letter-spacing="0.7">ACCOUNT</text>
+  <text x="102" y="387" fill="#f4f4f5" font-family="DejaVu Sans, Liberation Sans, Arial, sans-serif" font-size="16" font-weight="600">${safeAccount}</text>
+
+  <rect x="332" y="336" width="236" height="68" rx="16" fill="#111115" stroke="#222228" stroke-width="1"/>
+  <text x="352" y="361" fill="#71717a" font-family="DejaVu Sans, Liberation Sans, Arial, sans-serif" font-size="11" font-weight="600" letter-spacing="0.7">WHATSAPP</text>
+  <text x="352" y="387" fill="#f4f4f5" font-family="DejaVu Sans, Liberation Sans, Arial, sans-serif" font-size="16" font-weight="600">${safePhone}</text>
+
+  <rect x="582" y="336" width="236" height="68" rx="16" fill="#111115" stroke="#222228" stroke-width="1"/>
+  <text x="602" y="361" fill="#71717a" font-family="DejaVu Sans, Liberation Sans, Arial, sans-serif" font-size="11" font-weight="600" letter-spacing="0.7">VALIDITY</text>
+  <text x="602" y="387" fill="#f4f4f5" font-family="DejaVu Sans, Liberation Sans, Arial, sans-serif" font-size="16" font-weight="600">10 Minutes</text>
+
+  <text x="82" y="448" fill="#636366" font-family="DejaVu Sans, Liberation Sans, Arial, sans-serif" font-size="12">Never share this code with anyone.</text>
+  <text x="818" y="448" text-anchor="end" fill="#636366" font-family="DejaVu Sans, Liberation Sans, Arial, sans-serif" font-size="12">${issuedTime}</text>
+</svg>`;
+
+  return sharp(Buffer.from(svg)).png({ compressionLevel: 9 }).toBuffer();
+}
+
 app.post("/api/wa/send_otp", async (req, res) => {
-  const { phone, code } = req.body || {};
+  const { phone, code, username } = req.body || {};
   const cleanPhone = String(phone || "").replace(/[^0-9]/g, "");
   const cleanCode = String(code || "").replace(/[^0-9]/g, "") || String(code || "").trim();
   if (!cleanPhone || !cleanCode) {
@@ -765,7 +832,22 @@ app.post("/api/wa/send_otp", async (req, res) => {
       "_Valid for 10 minutes. Never share this code with anyone._",
     ].join("\n");
 
+    let otpImageBuffer = null;
+    try {
+      otpImageBuffer = await buildOtpCardImage({ code: cleanCode, phone: cleanPhone, username });
+    } catch (imgErr) {
+      console.warn(`[WhatsApp OTP] Image card render skipped:`, imgErr.message);
+    }
+
     const sendOtpToJid = async (destJid) => {
+      if (otpImageBuffer) {
+        try {
+          const sent = await waSock.sendMessage(destJid, { image: otpImageBuffer, caption: otpText });
+          return { mode: "image_with_text", jid: destJid, messageId: sent?.key?.id || null };
+        } catch (imgSendErr) {
+          console.warn(`[WhatsApp OTP] Image send fallback for ${destJid}:`, imgSendErr.message);
+        }
+      }
       const sent = await waSock.sendMessage(destJid, { text: otpText });
       return { mode: "formatted_text", jid: destJid, messageId: sent?.key?.id || null };
     };
