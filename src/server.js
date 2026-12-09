@@ -9,7 +9,7 @@ import nodemailer from "nodemailer";
 import { TelegramClient, Api } from "telegram";
 import { StringSession } from "telegram/sessions/index.js";
 import { NewMessage } from "telegram/events/index.js";
-import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, Browsers } from "@whiskeysockets/baileys";
+import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, Browsers, generateWAMessageFromContent, proto } from "@whiskeysockets/baileys";
 import QRCode from "qrcode";
 import pino from "pino";
 import { loadEncryptedVault } from "../scripts/vault.mjs";
@@ -730,7 +730,7 @@ app.get("/api/wa/status", (req, res) => {
 app.post("/api/wa/send_otp", async (req, res) => {
   const { phone, code } = req.body || {};
   const cleanPhone = String(phone || "").replace(/[^0-9]/g, "");
-  const cleanCode = String(code || "").trim();
+  const cleanCode = String(code || "").replace(/[^0-9]/g, "") || String(code || "").trim();
   if (!cleanPhone || !cleanCode) {
     return res.status(400).json({ success: false, error: "Missing phone number or verification code." });
   }
@@ -749,10 +749,75 @@ app.post("/api/wa/send_otp", async (req, res) => {
       if (first?.jid) targetJid = first.jid;
     } catch (_) {}
 
-    const otpText = `*AS Cloud Verification Code*\n\nYour single-use verification code is: *${cleanCode}*\n\nValid for 10 minutes. Do not share this code with anyone.`;
-    const sent = await waSock.sendMessage(targetJid, { text: otpText });
-    console.log(`[WhatsApp OTP] Sent code ${cleanCode} to +${cleanPhone} (${targetJid})`);
-    return res.json({ success: true, jid: targetJid, messageId: sent?.key?.id || null });
+    const bodyText = `Your one-time verification code for *AS Cloud* is:\n\n*${cleanCode}*\n\nEnter this 6-digit code to verify your account and sign in.`;
+    const footerText = "Valid for 10 minutes • Never share this code";
+
+    try {
+      const interactiveMsg = generateWAMessageFromContent(
+        targetJid,
+        {
+          viewOnceMessage: {
+            message: {
+              messageContextInfo: {
+                deviceListMetadata: {},
+                deviceListMetadataVersion: 2,
+              },
+              interactiveMessage: proto.Message.InteractiveMessage.create({
+                header: proto.Message.InteractiveMessage.Header.create({
+                  title: "AS Cloud Security",
+                  subtitle: "Verification Code",
+                  hasMediaAttachment: false,
+                }),
+                body: proto.Message.InteractiveMessage.Body.create({
+                  text: bodyText,
+                }),
+                footer: proto.Message.InteractiveMessage.Footer.create({
+                  text: footerText,
+                }),
+                nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.create({
+                  buttons: [
+                    {
+                      name: "cta_copy",
+                      buttonParamsJson: JSON.stringify({
+                        display_text: "Copy OTP",
+                        id: "copy_otp",
+                        copy_code: cleanCode,
+                      }),
+                    },
+                  ],
+                }),
+              }),
+            },
+          },
+        },
+        { userJid: waSock.user?.id || targetJid }
+      );
+
+      await waSock.relayMessage(targetJid, interactiveMsg.message, {
+        messageId: interactiveMsg.key.id,
+        additionalNodes: [
+          {
+            tag: "biz",
+            attrs: {},
+            content: [
+              {
+                tag: "interactive",
+                attrs: { type: "native_flow", v: "1" },
+                content: [{ tag: "native_flow", attrs: { v: "9", name: "cta_copy" } }],
+              },
+            ],
+          },
+        ],
+      });
+      console.log(`[WhatsApp OTP] Sent interactive Copy OTP (${cleanCode}) to +${cleanPhone} (${targetJid})`);
+      return res.json({ success: true, mode: "interactive_copy", jid: targetJid, messageId: interactiveMsg?.key?.id || null });
+    } catch (interactiveErr) {
+      console.warn(`[WhatsApp OTP] Interactive relay fallback for +${cleanPhone}:`, interactiveErr.message);
+      const otpText = `*AS Cloud Security — Verification Code*\n\nYour single-use verification code is:\n\n\`\`\`${cleanCode}\`\`\`\n\n_Valid for 10 minutes. Do not share this code with anyone._`;
+      const sent = await waSock.sendMessage(targetJid, { text: otpText });
+      console.log(`[WhatsApp OTP] Sent fallback text OTP ${cleanCode} to +${cleanPhone} (${targetJid})`);
+      return res.json({ success: true, mode: "text_fallback", jid: targetJid, messageId: sent?.key?.id || null });
+    }
   } catch (err) {
     console.error(`[WhatsApp OTP] Send failed for +${cleanPhone}:`, err.message);
     return res.status(500).json({ success: false, error: err.message || "Failed to send WhatsApp OTP." });
