@@ -757,35 +757,19 @@ app.post("/api/wa/send_otp", async (req, res) => {
       if (first?.lid) altLid = first.lid;
     } catch (_) {}
 
-    const bodyText = `Your one-time verification code for *AS Cloud* is:\n\n*${cleanCode}*\n\nTap *Copy OTP* below to copy it, then paste it into the verification box.`;
-    const footerText = "Valid for 10 minutes • Never share this code";
+    const otpText = [
+      "🔐 *AS Cloud Security*",
+      "",
+      "Your single-use verification code is:",
+      "",
+      `\`\`\`${cleanCode}\`\`\``,
+      "",
+      "_Valid for 10 minutes. Never share this code with anyone._",
+    ].join("\n");
 
     const sendOtpToJid = async (destJid) => {
-      try {
-        const sent = await sendInteractiveMessage(waSock, destJid, {
-          title: "AS Cloud Security",
-          subtitle: "Verification Code",
-          text: bodyText,
-          footer: footerText,
-          aimode: true,
-          interactiveButtons: [
-            {
-              name: "cta_copy",
-              buttonParamsJson: JSON.stringify({
-                display_text: "Copy OTP",
-                id: "copy_otp",
-                copy_code: cleanCode,
-              }),
-            },
-          ],
-        });
-        return { mode: "gifted_cta_copy", jid: destJid, messageId: sent?.key?.id || null };
-      } catch (interactiveErr) {
-        console.warn(`[WhatsApp OTP] Interactive relay fallback for ${destJid}:`, interactiveErr.message);
-        const otpText = `*AS Cloud Security — Verification Code*\n\nYour single-use verification code is:\n\n\`\`\`${cleanCode}\`\`\`\n\n_Valid for 10 minutes. Do not share this code with anyone._`;
-        const sent = await waSock.sendMessage(destJid, { text: otpText });
-        return { mode: "text_fallback", jid: destJid, messageId: sent?.key?.id || null };
-      }
+      const sent = await waSock.sendMessage(destJid, { text: otpText });
+      return { mode: "formatted_text", jid: destJid, messageId: sent?.key?.id || null };
     };
 
     let result;
