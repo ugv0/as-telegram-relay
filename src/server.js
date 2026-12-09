@@ -505,27 +505,54 @@ let waSock = null;
 let waStatus = "disconnected";
 let waLinkedNumber = process.env.WA_LINKED_NUMBER || "";
 let currentWaQR = null;
+let waReconnectTimer = null;
+let waStarting = false;
 const waAuthDir = path.resolve("config/baileys_auth");
 
+function scheduleWaReconnect(delayMs = 2000) {
+  if (waReconnectTimer) {
+    clearTimeout(waReconnectTimer);
+    waReconnectTimer = null;
+  }
+  waReconnectTimer = setTimeout(() => {
+    waReconnectTimer = null;
+    startWhatsAppRelay();
+  }, delayMs);
+}
+
 async function startWhatsAppRelay() {
+  if (waStarting) return;
+  waStarting = true;
+  if (waReconnectTimer) {
+    clearTimeout(waReconnectTimer);
+    waReconnectTimer = null;
+  }
   if (!fs.existsSync(waAuthDir)) fs.mkdirSync(waAuthDir, { recursive: true });
 
   try {
+    if (waSock) {
+      try { waSock.ev.removeAllListeners(); } catch (_) {}
+      try { waSock.end(undefined); } catch (_) {}
+      waSock = null;
+    }
+
     const { state, saveCreds } = await useMultiFileAuthState(waAuthDir);
     const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: undefined }));
     waStatus = "connecting";
 
-    waSock = makeWASocket({
+    const sock = makeWASocket({
       ...(version ? { version } : {}),
       auth: state,
       logger: pino({ level: "silent" }),
       printQRInTerminal: false,
       browser: Browsers.ubuntu("Chrome"),
     });
+    waSock = sock;
 
-    waSock.ev.on("creds.update", saveCreds);
+    sock.ev.on("creds.update", saveCreds);
 
-    waSock.ev.on("connection.update", async (update) => {
+    sock.ev.on("connection.update", async (update) => {
+      if (waSock !== sock) return;
       const { connection, lastDisconnect, qr } = update;
       if (qr) {
         currentWaQR = await QRCode.toDataURL(qr, { width: 360, margin: 2 });
@@ -536,7 +563,7 @@ async function startWhatsAppRelay() {
       if (connection === "open") {
         waStatus = "online";
         currentWaQR = null;
-        waLinkedNumber = waSock.user?.id?.split(":")[0] || waLinkedNumber || process.env.WA_LINKED_NUMBER || "";
+        waLinkedNumber = sock.user?.id?.split(":")[0] || waLinkedNumber || process.env.WA_LINKED_NUMBER || "";
         console.log(`[WhatsApp] Connected successfully as +${waLinkedNumber}`);
       }
 
@@ -549,15 +576,15 @@ async function startWhatsAppRelay() {
           currentWaQR = null;
           waLinkedNumber = "";
           try { fs.rmSync(waAuthDir, { recursive: true, force: true }); } catch (_) {}
-          setTimeout(startWhatsAppRelay, 2000);
+          scheduleWaReconnect(1500);
         } else {
-          setTimeout(startWhatsAppRelay, 4000);
+          scheduleWaReconnect(3000);
         }
       }
     });
 
     // Incoming WhatsApp verification listener
-    waSock.ev.on("messages.upsert", async ({ messages, type }) => {
+    sock.ev.on("messages.upsert", async ({ messages, type }) => {
       if (type !== "notify") return;
       for (const msg of messages) {
         if (msg.key.fromMe || !msg.message) continue;
@@ -655,6 +682,10 @@ async function startWhatsAppRelay() {
     });
   } catch (err) {
     console.error("[WhatsApp Relay Init Error]", err.message);
+    waStatus = "error";
+    scheduleWaReconnect(4000);
+  } finally {
+    waStarting = false;
   }
 }
 
@@ -688,6 +719,7 @@ app.get("/api/wa/check_code", (req, res) => {
 });
 
 app.get("/api/wa/status", (req, res) => {
+  res.set("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
   res.json({
     status: waStatus,
     phone: waLinkedNumber || process.env.WA_LINKED_NUMBER || "",
@@ -728,39 +760,85 @@ app.post("/api/wa/send_otp", async (req, res) => {
 });
 
 app.get("/api/wa/qr", async (req, res) => {
+  res.set("Cache-Control", "no-store, no-cache, must-revalidate, proxy-revalidate");
   if (req.query.fresh === "1") {
+    try { waSock?.ev?.removeAllListeners?.(); } catch (_) {}
     try { await waSock?.logout?.(); } catch (_) {}
+    try { waSock?.end?.(undefined); } catch (_) {}
+    waSock = null;
     currentWaQR = null;
     waLinkedNumber = "";
     waStatus = "connecting";
     try { fs.rmSync(waAuthDir, { recursive: true, force: true }); } catch (_) {}
-    setTimeout(startWhatsAppRelay, 400);
+    scheduleWaReconnect(300);
+    return res.redirect("/api/wa/qr");
   }
   if (req.query.format === "json") {
     return res.json({ status: waStatus, qr: currentWaQR, phone: waLinkedNumber });
   }
-  if (!currentWaQR) {
-    return res.send(`<html><body style="background:#000000;color:#f5f5f7;font-family:-apple-system,BlinkMacSystemFont,'Inter',sans-serif;text-align:center;padding:50px;">
-      <h2>${waStatus === "online" ? "WhatsApp is linked as +" + waLinkedNumber : "QR Code is preparing (" + waStatus + ")..."}</h2>
-      ${waStatus === "online"
-        ? '<p style="color:#8e8e93;margin:14px 0 22px;">Your linked account is ready to send OTPs.</p><a href="/api/wa/qr?fresh=1" style="display:inline-block;padding:10px 18px;border-radius:999px;background:#ffffff;color:#000000;text-decoration:none;font-weight:700;font-size:14px;">Link Different Account (New QR)</a>'
-        : '<p style="color:#8e8e93;">Refreshing in 2 seconds...</p><script>setTimeout(() => location.replace("/api/wa/qr"), 2000);</script>'}
-    </body></html>`);
-  }
-  res.send(`<html><body style="background:#000000;color:#f5f5f7;font-family:-apple-system,BlinkMacSystemFont,'Inter',sans-serif;text-align:center;padding:40px;">
-    <h2>Scan to Link WhatsApp (AS Cloud)</h2>
-    <div style="background:#fff;padding:16px;display:inline-block;border-radius:16px;margin:20px 0;">
-      <img src="${currentWaQR}" width="300" height="300" style="display:block;" />
+  const initialQR = currentWaQR || "";
+  const isOnline = waStatus === "online";
+  res.send(`<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Link WhatsApp - AS Cloud</title>
+</head>
+<body style="margin:0;min-height:100vh;background:#000000;color:#f5f5f7;font-family:-apple-system,BlinkMacSystemFont,'Inter',sans-serif;display:flex;align-items:center;justify-content:center;padding:24px;box-sizing:border-box;">
+  <div style="width:100%;max-width:420px;background:#0c0c0e;border:1px solid rgba(255,255,255,0.1);border-radius:20px;padding:28px 24px;text-align:center;">
+    <h2 id="title" style="margin:0 0 8px;font-size:20px;font-weight:700;">${isOnline ? "WhatsApp linked as +" + waLinkedNumber : "Scan to Link WhatsApp"}</h2>
+    <p id="subtitle" style="margin:0 0 18px;color:#8e8e93;font-size:13px;">${isOnline ? "Your linked account is ready to send 6-digit OTPs." : "Open WhatsApp &rarr; Linked Devices &rarr; Link a Device"}</p>
+    <div id="qrBox" style="background:#ffffff;padding:14px;display:${initialQR && !isOnline ? "inline-block" : "none"};border-radius:16px;margin:6px auto 16px;">
+      <img id="qrImg" src="${initialQR}" width="280" height="280" alt="WhatsApp QR Code" style="display:block;border-radius:6px;" />
     </div>
-    <p style="color:#8e8e93;">Open WhatsApp &rarr; Linked Devices &rarr; Link a Device</p>
-    <script>
-      setInterval(async () => {
-        const r = await fetch('/api/wa/status');
+    <div id="waitBox" style="display:${!initialQR && !isOnline ? "block" : "none"};padding:48px 16px;color:#8e8e93;font-size:14px;">
+      Generating QR code...
+    </div>
+    <div id="linkedBox" style="display:${isOnline ? "block" : "none"};padding:12px 0;">
+      <div style="color:#34c759;font-weight:600;margin-bottom:18px;">Connected &amp; Ready</div>
+      <a href="/api/wa/qr?fresh=1" style="display:inline-block;padding:10px 18px;border-radius:999px;background:#ffffff;color:#000000;text-decoration:none;font-weight:700;font-size:14px;">Link Different Account</a>
+    </div>
+    <div id="statusBadge" style="margin-top:10px;font-size:12px;color:#636366;">Status: ${waStatus}</div>
+  </div>
+  <script>
+    async function syncQR() {
+      try {
+        const r = await fetch('/api/wa/qr?format=json&t=' + Date.now(), { cache: 'no-store' });
         const d = await r.json();
-        if (d.status === 'online') location.replace('/api/wa/qr');
-      }, 2000);
-    </script>
-  </body></html>`);
+        const title = document.getElementById('title');
+        const subtitle = document.getElementById('subtitle');
+        const qrBox = document.getElementById('qrBox');
+        const qrImg = document.getElementById('qrImg');
+        const waitBox = document.getElementById('waitBox');
+        const linkedBox = document.getElementById('linkedBox');
+        const badge = document.getElementById('statusBadge');
+        badge.textContent = 'Status: ' + (d.status || 'connecting');
+        if (d.status === 'online') {
+          title.textContent = 'WhatsApp linked as +' + (d.phone || '');
+          subtitle.textContent = 'Your linked account is ready to send 6-digit OTPs.';
+          qrBox.style.display = 'none';
+          waitBox.style.display = 'none';
+          linkedBox.style.display = 'block';
+          return;
+        }
+        linkedBox.style.display = 'none';
+        title.textContent = 'Scan to Link WhatsApp';
+        subtitle.innerHTML = 'Open WhatsApp &rarr; Linked Devices &rarr; Link a Device';
+        if (d.qr) {
+          if (qrImg.src !== d.qr) qrImg.src = d.qr;
+          qrBox.style.display = 'inline-block';
+          waitBox.style.display = 'none';
+        } else {
+          qrBox.style.display = 'none';
+          waitBox.style.display = 'block';
+        }
+      } catch (e) {}
+    }
+    setInterval(syncQR, 1200);
+  </script>
+</body>
+</html>`);
 });
 
 // ---------------------------------------------------------------------------
@@ -1284,8 +1362,8 @@ app.post("/api/email/log_attempt", async (req, res) => {
 // ---------------------------------------------------------------------------
 // Server Bootstrap
 // ---------------------------------------------------------------------------
-app.listen(PORT, "0.0.0.0", async () => {
-  console.log(`[AS Relay] Server listening on http://0.0.0.0:${PORT}`);
+app.listen(PORT, async () => {
+  console.log(`[AS Relay] Server listening on http://localhost:${PORT}`);
 
   try {
     const { transporter } = getGmailTransporter();
