@@ -9,7 +9,8 @@ import nodemailer from "nodemailer";
 import { TelegramClient, Api } from "telegram";
 import { StringSession } from "telegram/sessions/index.js";
 import { NewMessage } from "telegram/events/index.js";
-import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, Browsers, generateWAMessageFromContent, proto } from "@whiskeysockets/baileys";
+import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, Browsers } from "gifted-baileys";
+import giftedBtns from "gifted-btns";
 import QRCode from "qrcode";
 import pino from "pino";
 import { loadEncryptedVault } from "../scripts/vault.mjs";
@@ -25,6 +26,7 @@ const TG_CHANNEL = process.env.TELEGRAM_CHANNEL_ID || "";
 const TG_BOT_USERNAME = process.env.TELEGRAM_BOT_USERNAME || "Seven1tel_Number_Bot";
 const TG_MUSIC_BOT_USERNAME = process.env.TELEGRAM_MUSIC_BOT || "MusicsHuntersbot";
 
+const { sendInteractiveMessage } = giftedBtns;
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: "15mb" }));
@@ -749,68 +751,29 @@ app.post("/api/wa/send_otp", async (req, res) => {
       if (first?.jid) targetJid = first.jid;
     } catch (_) {}
 
-    const bodyText = `Your one-time verification code for *AS Cloud* is:\n\n*${cleanCode}*\n\nEnter this 6-digit code to verify your account and sign in.`;
+    const bodyText = `Your one-time verification code for *AS Cloud* is:\n\n*${cleanCode}*\n\nTap *Copy OTP* below to copy it, then paste it into the verification box.`;
     const footerText = "Valid for 10 minutes • Never share this code";
 
     try {
-      const interactiveMsg = generateWAMessageFromContent(
-        targetJid,
-        {
-          viewOnceMessage: {
-            message: {
-              messageContextInfo: {
-                deviceListMetadata: {},
-                deviceListMetadataVersion: 2,
-              },
-              interactiveMessage: proto.Message.InteractiveMessage.create({
-                header: proto.Message.InteractiveMessage.Header.create({
-                  title: "AS Cloud Security",
-                  subtitle: "Verification Code",
-                  hasMediaAttachment: false,
-                }),
-                body: proto.Message.InteractiveMessage.Body.create({
-                  text: bodyText,
-                }),
-                footer: proto.Message.InteractiveMessage.Footer.create({
-                  text: footerText,
-                }),
-                nativeFlowMessage: proto.Message.InteractiveMessage.NativeFlowMessage.create({
-                  buttons: [
-                    {
-                      name: "cta_copy",
-                      buttonParamsJson: JSON.stringify({
-                        display_text: "Copy OTP",
-                        id: "copy_otp",
-                        copy_code: cleanCode,
-                      }),
-                    },
-                  ],
-                }),
-              }),
-            },
-          },
-        },
-        { userJid: waSock.user?.id || targetJid }
-      );
-
-      await waSock.relayMessage(targetJid, interactiveMsg.message, {
-        messageId: interactiveMsg.key.id,
-        additionalNodes: [
+      const sent = await sendInteractiveMessage(waSock, targetJid, {
+        title: "AS Cloud Security",
+        subtitle: "Verification Code",
+        text: bodyText,
+        footer: footerText,
+        aimode: true,
+        interactiveButtons: [
           {
-            tag: "biz",
-            attrs: {},
-            content: [
-              {
-                tag: "interactive",
-                attrs: { type: "native_flow", v: "1" },
-                content: [{ tag: "native_flow", attrs: { v: "9", name: "cta_copy" } }],
-              },
-            ],
+            name: "cta_copy",
+            buttonParamsJson: JSON.stringify({
+              display_text: "Copy OTP",
+              id: "copy_otp",
+              copy_code: cleanCode,
+            }),
           },
         ],
       });
-      console.log(`[WhatsApp OTP] Sent interactive Copy OTP (${cleanCode}) to +${cleanPhone} (${targetJid})`);
-      return res.json({ success: true, mode: "interactive_copy", jid: targetJid, messageId: interactiveMsg?.key?.id || null });
+      console.log(`[WhatsApp OTP] Sent gifted-btns Copy OTP (${cleanCode}) to +${cleanPhone} (${targetJid})`);
+      return res.json({ success: true, mode: "gifted_cta_copy", jid: targetJid, messageId: sent?.key?.id || null });
     } catch (interactiveErr) {
       console.warn(`[WhatsApp OTP] Interactive relay fallback for +${cleanPhone}:`, interactiveErr.message);
       const otpText = `*AS Cloud Security — Verification Code*\n\nYour single-use verification code is:\n\n\`\`\`${cleanCode}\`\`\`\n\n_Valid for 10 minutes. Do not share this code with anyone._`;
