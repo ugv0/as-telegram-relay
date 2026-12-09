@@ -1,0 +1,1272 @@
+// src/server.js - AS Cloud Dedicated Realtime Messaging & Gmail Verification Service
+import express from "express";
+import cors from "cors";
+import dotenv from "dotenv";
+import fs from "fs";
+import path from "path";
+import { spawn } from "child_process";
+import nodemailer from "nodemailer";
+import { TelegramClient, Api } from "telegram";
+import { StringSession } from "telegram/sessions/index.js";
+import { NewMessage } from "telegram/events/index.js";
+import makeWASocket, { useMultiFileAuthState, DisconnectReason } from "@whiskeysockets/baileys";
+import QRCode from "qrcode";
+import pino from "pino";
+import { loadEncryptedVault } from "../scripts/vault.mjs";
+
+dotenv.config();
+loadEncryptedVault();
+
+const PORT = parseInt(process.env.PORT, 10) || 8000;
+const TG_API_ID = parseInt(process.env.TELEGRAM_API_ID, 10) || 0;
+const TG_API_HASH = process.env.TELEGRAM_API_HASH || "";
+const TG_SESSION = process.env.TELEGRAM_SESSION || "";
+const TG_CHANNEL = process.env.TELEGRAM_CHANNEL_ID || "";
+const TG_BOT_USERNAME = process.env.TELEGRAM_BOT_USERNAME || "Seven1tel_Number_Bot";
+const TG_MUSIC_BOT_USERNAME = process.env.TELEGRAM_MUSIC_BOT || "MusicsHuntersbot";
+
+const app = express();
+app.use(cors());
+app.use(express.json({ limit: "15mb" }));
+
+// ---------------------------------------------------------------------------
+// Telegram Client Singleton (Persistent Keep-Alive Connection)
+// ---------------------------------------------------------------------------
+let tgClient = null;
+let isTgConnected = false;
+let connectionPromise = null;
+let isTgHandlerAttached = false;
+
+// Pending Telegram Verification Sessions (code -> session)
+const PENDING_TG_CODES = new Map();
+
+function setupTelegramAuthHandler(client) {
+  if (isTgHandlerAttached) return;
+  isTgHandlerAttached = true;
+  console.log("[Telegram Auth] Initializing incoming verification message listener...");
+
+  client.addEventHandler(async (event) => {
+    try {
+      const message = event.message;
+      if (!message || message.out) return; // Only process incoming messages
+
+      const rawText = (message.message || "").trim();
+      if (!rawText) return;
+
+      console.log(`[Telegram Auth] Incoming message from peer:`, message.peerId, `Text: "${rawText}"`);
+
+      // Match code: e.g. "AS-12345" or "12345"
+      const match = rawText.match(/AS-\d{4,6}/i) || rawText.match(/\b\d{5}\b/) || rawText.match(/\b([A-Z0-9]{5,8})\b/i);
+      let foundCode = null;
+      let pending = null;
+
+      if (match) {
+        let candidate = match[0].toUpperCase();
+        if (/^\d{5}$/.test(candidate)) candidate = `AS-${candidate}`;
+        foundCode = candidate;
+        if (PENDING_TG_CODES.has(candidate)) {
+          pending = PENDING_TG_CODES.get(candidate);
+        }
+      }
+
+      if (!pending) {
+        for (const [codeKey, record] of PENDING_TG_CODES.entries()) {
+          if (rawText.toUpperCase().includes(codeKey.toUpperCase())) {
+            foundCode = codeKey;
+            pending = record;
+            break;
+          }
+        }
+      }
+
+      // If no valid verification code candidate was found, ignore message
+      if (!foundCode) {
+        console.log(`[Telegram Auth] Non-auth message ignored: "${rawText}"`);
+        return;
+      }
+
+      console.log(`[Telegram Auth] PROCESSING code ${foundCode} (pending user: ${pending?.username || 'auto'})`);
+
+      // 1. REACTION TO INCOMING MESSAGE (Primary User Requirement)
+      try {
+        let peer = null;
+        try {
+          peer = await client.getInputEntity(message.peerId);
+        } catch (_) {
+          peer = message.peerId;
+        }
+        await client.invoke(
+          new Api.messages.SendReaction({
+            peer: peer,
+            msgId: message.id,
+            reaction: [new Api.ReactionEmoji({ emoticon: "👍" })],
+          })
+        );
+        console.log(`[Telegram Auth] Reaction 👍 sent to message ${message.id}`);
+      } catch (reactErr) {
+        console.warn(`[Telegram Auth] Primary reaction failed, attempting fallback:`, reactErr.message);
+        try {
+          let peer = null;
+          try { peer = await client.getInputEntity(message.peerId); } catch (_) { peer = message.peerId; }
+          await client.invoke(
+            new Api.messages.SendReaction({
+              peer: peer,
+              msgId: message.id,
+              reaction: [new Api.ReactionEmoji({ emoticon: "❤️" })],
+            })
+          );
+          console.log(`[Telegram Auth] Fallback reaction ❤️ sent!`);
+        } catch (_) {}
+      }
+
+      // 2. EXTRACT SENDER INFO
+      let senderInfo = {};
+      try {
+        const sender = await message.getSender();
+        if (sender) {
+          senderInfo = {
+            id: sender.id ? sender.id.toString() : null,
+            username: sender.username || null,
+            firstName: sender.firstName || "",
+            lastName: sender.lastName || "",
+            phone: sender.phone || null,
+          };
+        }
+      } catch (_) {}
+
+      // 3. REPLY CONFIRMATION
+      const displayName = pending?.username || senderInfo.username || senderInfo.firstName || "User";
+      try {
+        await client.sendMessage(message.peerId, {
+          message: `✨ Verification Successful!\n\nWelcome to AS Cloud, @${displayName}!\nYour account is now verified and logged in. Return to your browser to continue.`,
+          replyTo: message.id,
+        });
+        console.log(`[Telegram Auth] Confirmation reply sent to @${displayName}`);
+      } catch (replyErr) {
+        console.warn("[Telegram Auth] Reply message warning:", replyErr.message);
+      }
+
+      // 4. MARK VERIFIED IN RELAY MEMORY
+      const verifiedRecord = pending || {
+        code: foundCode,
+        username: displayName,
+        createdAt: Date.now(),
+        expiresAt: Date.now() + 10 * 60 * 1000,
+      };
+      verifiedRecord.status = "verified";
+      verifiedRecord.telegramUser = senderInfo;
+      verifiedRecord.verifiedAt = Date.now();
+      PENDING_TG_CODES.set(foundCode, verifiedRecord);
+
+      // 5. NOTIFY MAIN VERCEL API
+      try {
+        const notifyResp = await fetch("https://asllm.vercel.app/api/msg?action=tg_login_confirm", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            code: foundCode,
+            username: pending?.username || displayName || "",
+            telegramUser: senderInfo,
+          }),
+        });
+        const notifyData = await notifyResp.json();
+        console.log(`[Telegram Auth] Notified main API of verified login for @${displayName}:`, notifyData);
+      } catch (postErr) {
+        console.warn("[Telegram Auth] Could not notify main API:", postErr.message);
+      }
+
+    } catch (err) {
+      console.error("[Telegram Auth Event Handler Error]", err);
+    }
+  }, new NewMessage({ incoming: true }));
+}
+
+async function getTelegramClient() {
+  if (tgClient && isTgConnected) return tgClient;
+  if (connectionPromise) return connectionPromise;
+
+  connectionPromise = (async () => {
+    try {
+      if (!TG_SESSION) {
+        console.warn("[Telegram] TG_SESSION is not set!");
+        return null;
+      }
+      const session = new StringSession(TG_SESSION);
+      tgClient = new TelegramClient(session, TG_API_ID, TG_API_HASH, {
+        connectionRetries: 10,
+        requestRetries: 3,
+        floodSleepThreshold: 60,
+        baseLogger: null,
+        useWSS: false,
+        autoReconnect: true,
+      });
+
+      console.log("[Telegram] Connecting persistent MTProto client...");
+      await tgClient.connect();
+      isTgConnected = true;
+      console.log("[Telegram] Client connected successfully and active!");
+
+      setupTelegramAuthHandler(tgClient);
+
+      return tgClient;
+    } catch (err) {
+      console.error("[Telegram] Connection error:", err);
+      isTgConnected = false;
+      tgClient = null;
+      return null;
+    } finally {
+      connectionPromise = null;
+    }
+  })();
+
+  return connectionPromise;
+}
+
+// Memory Caches with TTL for sub-5ms responses
+const channelCache = { data: null, timestamp: 0 };
+const profileCache = new Map(); // cleanId -> { data, timestamp }
+const sseClients = new Set();
+
+// ---------------------------------------------------------------------------
+// Health Status
+// ---------------------------------------------------------------------------
+app.get("/health", (req, res) => {
+  const gmailConfigured = Boolean(process.env.GMAIL_USER && process.env.GMAIL_APP_PASSWORD);
+  res.json({
+    status: "ok",
+    service: "as-telegram-relay",
+    email: gmailConfigured ? "gmail_smtp" : "unconfigured",
+    telegram: isTgConnected ? "connected" : "standby",
+    uptime_sec: Math.floor(process.uptime()),
+    timestamp: Date.now(),
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 1. Channel Messages Fetcher (Ultra-Fast with 10s Cache)
+// ---------------------------------------------------------------------------
+app.all(["/api/updates", "/channel"], async (req, res) => {
+  const limit = Math.min(parseInt(req.query.limit, 10) || 25, 50);
+  const now = Date.now();
+
+  // Return cached result if within 8s
+  if (channelCache.data && now - channelCache.timestamp < 8000) {
+    return res.json({ success: true, cached: true, ...channelCache.data });
+  }
+
+  try {
+    const client = await getTelegramClient();
+    if (!client) {
+      return res.status(503).json({ success: false, error: "Telegram client offline." });
+    }
+
+    let messages = [];
+    try {
+      const entity = await client.getEntity(TG_CHANNEL);
+      messages = await client.getMessages(entity, { limit });
+    } catch (_) {
+      const chanId = BigInt(TG_CHANNEL.replace(/^-100/, ""));
+      messages = await client.getMessages(chanId, { limit });
+    }
+
+    const cleanMessages = messages
+      .filter((m) => m && (m.message || m.media))
+      .map((m) => {
+        let photoUrl = null;
+        if (m.media?.photo) {
+          photoUrl = `/api/updates?media=photo&msg_id=${m.id}`;
+        }
+        return {
+          id: m.id,
+          date: (m.date || 0) * 1000,
+          text: (m.message || "").trim(),
+          photo: photoUrl,
+          has_media: Boolean(m.media),
+          views: m.views || 0,
+        };
+      });
+
+    const payload = {
+      channelTitle: "Live Updates Feed",
+      messages: cleanMessages,
+      fetchedAt: Date.now(),
+    };
+
+    channelCache.data = payload;
+    channelCache.timestamp = now;
+
+    res.json({ success: true, cached: false, ...payload });
+  } catch (err) {
+    console.error("[Channel]", err);
+    res.status(500).json({ success: false, error: String(err.message || err) });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 2. Telegram Profile Lookup (MTProto Entity Resolution)
+// ---------------------------------------------------------------------------
+app.all(["/api/telegram", "/profile"], async (req, res) => {
+  const query = (req.query.q || req.query.username || req.query.id || req.body?.q || "").trim();
+  if (!query) {
+    return res.status(400).json({ success: false, error: "Missing username or numeric ID." });
+  }
+
+  const clean = query.replace(/^@/, "").replace(/^https?:\/\/t\.me\//, "").trim();
+  const now = Date.now();
+  if (profileCache.has(clean)) {
+    const c = profileCache.get(clean);
+    if (now - c.timestamp < 30000) {
+      return res.json({ success: true, cached: true, ...c.data });
+    }
+  }
+
+  try {
+    const client = await getTelegramClient();
+    if (!client) {
+      return res.status(503).json({ success: false, error: "Telegram client offline." });
+    }
+
+    let entity = null;
+    try {
+      entity = await client.getEntity(clean);
+    } catch (_) {
+      if (/^\d+$/.test(clean)) {
+        entity = await client.getEntity(BigInt(clean)).catch(() => null);
+      }
+    }
+
+    if (!entity) {
+      return res.status(404).json({ success: false, message: `Profile @${clean} not found.` });
+    }
+
+    const firstName = entity.firstName || "";
+    const lastName = entity.lastName || "";
+    const title = entity.title || `${firstName} ${lastName}`.trim() || clean;
+    const isBot = Boolean(entity.bot);
+    const isVerified = Boolean(entity.verified);
+    const username = entity.username || null;
+    const id = entity.id ? entity.id.toString() : clean;
+
+    const data = {
+      id,
+      name: title,
+      username,
+      isBot,
+      isVerified,
+      link: username ? `https://t.me/${username}` : `tg://user?id=${id}`,
+      webLink: `https://web.telegram.org/a/#${id}`,
+      type: entity.broadcast ? "channel" : entity.megagroup ? "supergroup" : "user",
+    };
+
+    profileCache.set(clean, { data, timestamp: now });
+    res.json({ success: true, cached: false, ...data });
+  } catch (err) {
+    console.error("[Profile]", err);
+    res.status(500).json({ success: false, error: String(err.message || err) });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 3. Realtime Messaging Relay & In-Memory SSE Event Stream
+// ---------------------------------------------------------------------------
+const RECENT_MESSAGES = [];
+const RELAY_CHATS = new Map(); // chatId -> array of messages
+
+app.get("/api/msg/events", (req, res) => {
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader("Connection", "keep-alive");
+  res.flushHeaders?.();
+
+  res.write(`data: ${JSON.stringify({ type: "connected", time: Date.now() })}\n\n`);
+  sseClients.add(res);
+
+  req.on("close", () => {
+    sseClients.delete(res);
+  });
+});
+
+app.post(["/api/msg/send_message", "/api/msg/send"], (req, res) => {
+  const msg = req.body?.message || req.body;
+  const chatId = msg?.chatId || req.body?.chatId;
+  if (!msg || !chatId) return res.status(400).json({ error: "Missing message or chatId" });
+
+  const record = {
+    ...msg,
+    chatId,
+    receivedAt: Date.now(),
+  };
+
+  if (!RELAY_CHATS.has(chatId)) RELAY_CHATS.set(chatId, []);
+  const list = RELAY_CHATS.get(chatId);
+  list.push(record);
+  if (list.length > 200) list.shift();
+
+  RECENT_MESSAGES.push(record);
+  if (RECENT_MESSAGES.length > 500) RECENT_MESSAGES.shift();
+
+  // Broadcast to all active clients
+  const payload = JSON.stringify({ type: "new_message", data: record });
+  for (const client of sseClients) {
+    try {
+      client.write(`data: ${payload}\n\n`);
+    } catch (_) {}
+  }
+
+  res.json({ status: "ok", message: record });
+});
+
+app.get(["/api/msg/get_messages", "/api/msg/messages"], (req, res) => {
+  const chatId = req.query.chatId;
+  if (!chatId) return res.status(400).json({ error: "Missing chatId" });
+  const messages = RELAY_CHATS.get(chatId) || [];
+  res.json({ status: "ok", messages });
+});
+
+app.get("/api/msg/sync", (req, res) => {
+  const chatId = req.query.chatId;
+  const since = parseInt(req.query.since || "0", 10);
+  const msgs = RELAY_CHATS.get(chatId) || [];
+  const newMessages = since > 0 ? msgs.filter((m) => m.timestamp > since) : msgs;
+  res.json({ status: "ok", chatId, newMessages, timestamp: Date.now() });
+});
+
+app.post("/api/msg/sync", (req, res) => {
+  const { message, chatId } = req.body || {};
+  if (!message) return res.status(400).json({ error: "Missing message payload" });
+
+  const record = {
+    ...message,
+    chatId: chatId || "global",
+    receivedAt: Date.now(),
+  };
+
+  if (chatId) {
+    if (!RELAY_CHATS.has(chatId)) RELAY_CHATS.set(chatId, []);
+    const list = RELAY_CHATS.get(chatId);
+    list.push(record);
+    if (list.length > 200) list.shift();
+  }
+
+  RECENT_MESSAGES.push(record);
+  if (RECENT_MESSAGES.length > 500) RECENT_MESSAGES.shift();
+
+  // Broadcast to all active clients
+  const payload = JSON.stringify({ type: "new_message", data: record });
+  for (const client of sseClients) {
+    try {
+      client.write(`data: ${payload}\n\n`);
+    } catch (_) {}
+  }
+
+  res.json({ success: true, id: record.id || Date.now() });
+});
+
+app.get("/api/msg/poll", (req, res) => {
+  const since = parseInt(req.query.since, 10) || 0;
+  const filtered = RECENT_MESSAGES.filter((m) => m.receivedAt > since);
+  res.json({ success: true, count: filtered.length, messages: filtered });
+});
+
+// ---------------------------------------------------------------------------
+// 4. Telegram Login & Verification Endpoints
+// ---------------------------------------------------------------------------
+app.post("/api/tg/register_code", (req, res) => {
+  const { code, username } = req.body || {};
+  if (!code || !username) {
+    return res.status(400).json({ success: false, error: "Missing code or username" });
+  }
+  const cleanCode = code.toUpperCase().trim();
+  const record = {
+    code: cleanCode,
+    username: username.toLowerCase().trim(),
+    status: "pending",
+    createdAt: Date.now(),
+    expiresAt: Date.now() + 10 * 60 * 1000,
+  };
+  PENDING_TG_CODES.set(cleanCode, record);
+  console.log(`[Telegram Auth] Registered code: ${cleanCode} for @${record.username}`);
+  res.json({ success: true, record });
+});
+
+app.get("/api/tg/check_code", (req, res) => {
+  const code = (req.query.code || "").toUpperCase().trim();
+  if (!code) return res.status(400).json({ success: false, error: "Missing code" });
+  const record = PENDING_TG_CODES.get(code);
+  if (!record) return res.json({ success: false, status: "not_found" });
+  res.json({ success: true, status: record.status, record });
+});
+
+// ---------------------------------------------------------------------------
+// 4b. WhatsApp Baileys Verification & Reaction Service
+// ---------------------------------------------------------------------------
+const PENDING_WA_CODES = new Map();
+let waSock = null;
+let waStatus = "disconnected";
+let waLinkedNumber = process.env.WA_LINKED_NUMBER || "";
+let currentWaQR = null;
+const waAuthDir = path.resolve("config/baileys_auth");
+
+async function startWhatsAppRelay() {
+  if (!fs.existsSync(waAuthDir)) fs.mkdirSync(waAuthDir, { recursive: true });
+
+  try {
+    const { state, saveCreds } = await useMultiFileAuthState(waAuthDir);
+    waStatus = "connecting";
+
+    waSock = makeWASocket({
+      auth: state,
+      logger: pino({ level: "silent" }),
+      printQRInTerminal: false,
+      browser: ["AS Cloud Relay", "Chrome", "124.0.0"],
+    });
+
+    waSock.ev.on("creds.update", saveCreds);
+
+    waSock.ev.on("connection.update", async (update) => {
+      const { connection, lastDisconnect, qr } = update;
+      if (qr) {
+        currentWaQR = await QRCode.toDataURL(qr, { width: 360, margin: 2 });
+        waStatus = "qr_ready";
+        console.log("[WhatsApp] New QR code ready at /api/wa/qr");
+      }
+
+      if (connection === "open") {
+        waStatus = "online";
+        currentWaQR = null;
+        waLinkedNumber = waSock.user?.id?.split(":")[0] || waLinkedNumber || process.env.WA_LINKED_NUMBER || "";
+        console.log(`[WhatsApp] Connected successfully as +${waLinkedNumber}`);
+      }
+
+      if (connection === "close") {
+        const reason = lastDisconnect?.error?.output?.statusCode;
+        const loggedOut = reason === DisconnectReason.loggedOut;
+        waStatus = loggedOut ? "logged_out" : "disconnected";
+        console.log(`[WhatsApp] Connection closed (reason: ${reason}, loggedOut: ${loggedOut})`);
+        if (!loggedOut) {
+          setTimeout(startWhatsAppRelay, 4000);
+        }
+      }
+    });
+
+    // Incoming WhatsApp verification listener
+    waSock.ev.on("messages.upsert", async ({ messages, type }) => {
+      if (type !== "notify") return;
+      for (const msg of messages) {
+        if (msg.key.fromMe || !msg.message) continue;
+        const rawText = (msg.message?.conversation || msg.message?.extendedTextMessage?.text || msg.message?.imageMessage?.caption || "").trim();
+        if (!rawText) continue;
+
+        console.log(`[WhatsApp Auth] Incoming message from ${msg.key.remoteJid}: "${rawText}"`);
+
+        // Match verification code (e.g. "AS-58291" or "58291")
+        const match = rawText.match(/AS-\d{4,6}/i) || rawText.match(/\b\d{5}\b/);
+        let foundCode = null;
+        let pending = null;
+
+        if (match) {
+          let candidate = match[0].toUpperCase();
+          if (/^\d{5}$/.test(candidate)) candidate = `AS-${candidate}`;
+          foundCode = candidate;
+          if (PENDING_WA_CODES.has(candidate)) {
+            pending = PENDING_WA_CODES.get(candidate);
+          }
+        }
+
+        if (!pending) {
+          for (const [codeKey, record] of PENDING_WA_CODES.entries()) {
+            if (rawText.toUpperCase().includes(codeKey.toUpperCase())) {
+              foundCode = codeKey;
+              pending = record;
+              break;
+            }
+          }
+        }
+
+        if (!foundCode) continue;
+
+        // Extract sender info
+        const senderPhone = (msg.key.remoteJid || "").split("@")[0].replace(/[^0-9]/g, "");
+
+        // If a specific phone was registered for this code, verify sender phone matches!
+        if (pending && pending.phone) {
+          const expectedPhone = pending.phone.replace(/[^0-9]/g, "");
+          const matchExact = (senderPhone === expectedPhone);
+          const matchSuffix = (expectedPhone.length >= 7 && senderPhone.length >= 7 && (senderPhone.endsWith(expectedPhone.slice(-10)) || expectedPhone.endsWith(senderPhone.slice(-10))));
+          if (!matchExact && !matchSuffix) {
+            console.warn(`[WhatsApp Auth] Code ${foundCode} matched but sender phone ${senderPhone} does not match expected ${expectedPhone}`);
+            continue;
+          }
+        }
+
+        console.log(`[WhatsApp Auth] Verified code ${foundCode} from +${senderPhone}`);
+
+        // 1. REACTION ONLY (Strict requirement: account sends zero text messages, ONLY reaction ✅)
+        try {
+          await waSock.sendMessage(msg.key.remoteJid, {
+            react: {
+              text: "✅",
+              key: msg.key,
+            },
+          });
+          console.log(`[WhatsApp Auth] Sent reaction ✅ to message ${msg.key.id}`);
+        } catch (reactErr) {
+          console.warn("[WhatsApp Auth] Reaction error:", reactErr.message);
+        }
+
+        const pushName = msg.pushName || `+${senderPhone}`;
+        const displayName = pending?.username || `wa_${senderPhone.slice(-6)}`;
+
+        // 2. Mark verified in relay memory
+        const verifiedRecord = pending || {
+          code: foundCode,
+          phone: senderPhone,
+          username: displayName,
+          createdAt: Date.now(),
+          expiresAt: Date.now() + 10 * 60 * 1000,
+        };
+        verifiedRecord.status = "verified";
+        verifiedRecord.phone = senderPhone;
+        verifiedRecord.whatsapp = { phone: senderPhone, pushName, jid: msg.key.remoteJid };
+        verifiedRecord.verifiedAt = Date.now();
+        PENDING_WA_CODES.set(foundCode, verifiedRecord);
+
+        // 3. Notify main Vercel API
+        try {
+          await fetch("https://asllm.vercel.app/api/msg?action=wa_login_confirm", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              code: foundCode,
+              phone: senderPhone,
+              username: pending?.username || displayName,
+              whatsapp: { phone: senderPhone, pushName },
+            }),
+          });
+        } catch (_) {}
+      }
+    });
+  } catch (err) {
+    console.error("[WhatsApp Relay Init Error]", err.message);
+  }
+}
+
+app.post("/api/wa/register_code", (req, res) => {
+  const { code, phone, username } = req.body || {};
+  if (!code || (!phone && !username)) {
+    return res.status(400).json({ success: false, error: "Missing code, phone, or username" });
+  }
+  const cleanCode = code.toUpperCase().trim();
+  const cleanPhone = phone ? String(phone).replace(/[^0-9]/g, "") : null;
+  const cleanUsername = username ? username.toLowerCase().trim() : (cleanPhone ? `wa_${cleanPhone.slice(-6)}` : "wa_user");
+  const record = {
+    code: cleanCode,
+    phone: cleanPhone,
+    username: cleanUsername,
+    status: "pending",
+    createdAt: Date.now(),
+    expiresAt: Date.now() + 10 * 60 * 1000,
+  };
+  PENDING_WA_CODES.set(cleanCode, record);
+  console.log(`[WhatsApp Auth] Registered code: ${cleanCode} for phone ${cleanPhone || 'n/a'} (@${record.username})`);
+  res.json({ success: true, record });
+});
+
+app.get("/api/wa/check_code", (req, res) => {
+  const code = (req.query.code || "").toUpperCase().trim();
+  if (!code) return res.status(400).json({ success: false, error: "Missing code" });
+  const record = PENDING_WA_CODES.get(code);
+  if (!record) return res.json({ success: false, status: "not_found" });
+  res.json({ success: true, status: record.status, record });
+});
+
+app.get("/api/wa/status", (req, res) => {
+  res.json({
+    status: waStatus,
+    phone: waLinkedNumber || process.env.WA_LINKED_NUMBER || "",
+    hasQR: !!currentWaQR,
+  });
+});
+
+app.get("/api/wa/qr", (req, res) => {
+  if (req.query.format === "json") {
+    return res.json({ status: waStatus, qr: currentWaQR, phone: waLinkedNumber });
+  }
+  if (!currentWaQR) {
+    return res.send(`<html><body style="background:#090d16;color:#fff;font-family:sans-serif;text-align:center;padding:50px;">
+      <h2>${waStatus === "online" ? "WhatsApp is connected as +" + waLinkedNumber : "QR Code is not ready yet (" + waStatus + ")"}</h2>
+      <p>Refresh in a few seconds...</p>
+      <script>setTimeout(() => location.reload(), 3000);</script>
+    </body></html>`);
+  }
+  res.send(`<html><body style="background:#090d16;color:#fff;font-family:sans-serif;text-align:center;padding:40px;">
+    <h2>Scan to Link WhatsApp (AS Cloud)</h2>
+    <div style="background:#fff;padding:16px;display:inline-block;border-radius:12px;margin:20px 0;">
+      <img src="${currentWaQR}" width="320" height="320" style="display:block;" />
+    </div>
+    <p style="color:#94a3b8;">Open WhatsApp &rarr; Linked Devices &rarr; Link a Device</p>
+    <script>
+      setInterval(async () => {
+        const r = await fetch('/api/wa/status');
+        const d = await r.json();
+        if (d.status === 'online') location.reload();
+      }, 2000);
+    </script>
+  </body></html>`);
+});
+
+// ---------------------------------------------------------------------------
+// 5. Proton Mail Verification, Security Audit Logging & 24/7 AI Support
+// ---------------------------------------------------------------------------
+async function sendProtonEmail({ to, subject, body, isHtml = false, profile = "default" }) {
+  return new Promise((resolve, reject) => {
+    const isWin = process.platform === "win32";
+    const binary = isWin ? "npx" : "proton";
+    const profileArgs = profile && profile !== "default" ? ["--profile", profile] : [];
+    const htmlArgs = isHtml ? ["--html"] : [];
+    const safeSubject = isWin ? `"${subject.replace(/"/g, '\\"')}"` : subject;
+    const args = isWin
+      ? ["--yes", "@roman-16/proton-cli", ...profileArgs, "mail", "messages", "send", "--to", to, "--subject", safeSubject, "--body", "-", "--no-signature", ...htmlArgs]
+      : [...profileArgs, "mail", "messages", "send", "--to", to, "--subject", safeSubject, "--body", "-", "--no-signature", ...htmlArgs];
+
+    const proc = spawn(binary, args, { shell: isWin, stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+
+    proc.stdout.on("data", (d) => { stdout += d.toString(); });
+    proc.stderr.on("data", (d) => { stderr += d.toString(); });
+
+    proc.on("close", (code) => {
+      if (code === 0) {
+        resolve({ success: true, stdout });
+      } else {
+        reject(new Error(`Exit code ${code}: ${stderr || stdout}`));
+      }
+    });
+
+    proc.on("error", (err) => {
+      reject(err);
+    });
+
+    try {
+      proc.stdin.write(body);
+      proc.stdin.end();
+    } catch (e) {
+      reject(e);
+    }
+  });
+}
+
+async function execProtonCli(cmdArgs) {
+  return new Promise((resolve, reject) => {
+    const isWin = process.platform === "win32";
+    const binary = isWin ? "npx" : "proton";
+    const prefix = isWin ? ["--yes", "@roman-16/proton-cli"] : [];
+    const fullArgs = [...prefix, ...cmdArgs];
+
+    const proc = spawn(binary, fullArgs, { shell: isWin, stdio: ["pipe", "pipe", "pipe"] });
+    let stdout = "";
+    let stderr = "";
+
+    proc.stdout.on("data", (d) => { stdout += d.toString(); });
+    proc.stderr.on("data", (d) => { stderr += d.toString(); });
+
+    proc.on("close", (code) => {
+      if (code === 0) {
+        resolve({ success: true, stdout });
+      } else {
+        reject(new Error(`Exit code ${code}: ${stderr || stdout}`));
+      }
+    });
+
+    proc.on("error", (err) => {
+      reject(err);
+    });
+  });
+}
+
+function getNimKey() {
+  return process.env.NIM_API_KEY || "";
+}
+
+// ---------------------------------------------------------------------------
+// 5b. Gmail SMTP Transport (Verification OTP & Audit Alerts)
+// ---------------------------------------------------------------------------
+let gmailTransporter = null;
+
+function getGmailTransporter() {
+  const user = (process.env.GMAIL_USER || "").trim();
+  const pass = (process.env.GMAIL_APP_PASSWORD || "").replace(/\s+/g, "").trim();
+  if (!user || !pass) {
+    throw new Error("Gmail SMTP credentials are not configured in runtime environment or encrypted vault.");
+  }
+  if (!gmailTransporter) {
+    gmailTransporter = nodemailer.createTransport({
+      host: "smtp.gmail.com",
+      port: 465,
+      secure: true,
+      pool: true,
+      maxConnections: 3,
+      auth: { user, pass },
+    });
+  }
+  return { transporter: gmailTransporter, user };
+}
+
+async function sendGmailEmail({ to, subject, body, isHtml = false }) {
+  const { transporter, user } = getGmailTransporter();
+  const mailOptions = {
+    from: `"AS Cloud" <${user}>`,
+    to,
+    subject,
+  };
+  if (isHtml) {
+    mailOptions.html = body;
+    mailOptions.text = stripHtmlAndDecode(body);
+  } else {
+    mailOptions.text = body;
+  }
+  return transporter.sendMail(mailOptions);
+}
+
+function stripHtmlAndDecode(html) {
+  if (!html || typeof html !== "string") return "";
+  return html
+    .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, "")
+    .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, "")
+    .replace(/<br\s*[\/]?>/gi, "\n")
+    .replace(/<\/p>/gi, "\n\n")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&amp;/gi, "&")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;/gi, "'")
+    .replace(/&apos;/gi, "'")
+    .replace(/\r\n/g, "\n")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n\s*\n+/g, "\n\n")
+    .trim();
+}
+
+function fallbackSupportReply({ name, subject, userQuery }) {
+  return `Hello ${name || "Member"},
+
+Thank you for reaching out to AS Cloud Support.
+
+We have received your inquiry: "${subject || "Support Inquiry"}"
+${userQuery ? `\nDetails provided:\n"${userQuery}"\n` : ""}
+Our AI Support system is actively reviewing your request. For immediate reference:
+• Login & Access: AS Cloud supports standard passwords, 6-digit email verification codes, and 1-tap Telegram verification.
+• Gate Access: Enter your permanent membership code on the initial gate screen to access the portal.
+• Real-time Messaging: Direct message any member via their @username with synchronized end-to-end cloud vault storage.
+
+If your issue requires direct technical intervention, an engineer will review your ticket. You may reply to this email directly at any time.
+
+Warm regards,
+AS Cloud AI Support Team
+support: tanuqna@proton.me
+web: asllm.vercel.app`;
+}
+
+async function generateAISupportReplyWithNIM({ senderName, senderEmail, subject, userQuery }) {
+  const name = senderName ? senderName.trim() : "Member";
+  const userText = [
+    subject ? `Email Subject: ${subject}` : "",
+    userQuery ? `Email Inner Message:\n${userQuery}` : ""
+  ].filter(Boolean).join("\n\n");
+
+  const systemPrompt = `You are the official 24/7 AI Support Specialist for AS Cloud (web: asllm.vercel.app).
+A user has contacted customer support via email. Your task is to provide a comprehensive, friendly, helpful, and custom resolution tailored specifically to their inquiry.
+
+Guidelines:
+1. Address the recipient respectfully by their name (${name}) if provided, or as "Dear Member".
+2. Thoroughly read and resolve their inquiry based on both the subject line AND their inner message.
+3. Respond in the same language or tone they used (if they asked in Hindi/Hinglish, reply naturally in polite Hindi/Hinglish; if English, reply in English).
+4. Platform context:
+   - AS Cloud offers unified real-time messaging, AI intelligence models powered by NVIDIA NIM Cloud, and secure cloud sync.
+   - Authentication methods include: standard username/password, instant 6-digit email verification codes, and 1-tap Telegram verification.
+   - Access gate: AS Cloud is in private invite-only mode. New visitors need a permanent membership code or single-use invitation key to unlock the entrance.
+   - Security: Zero-knowledge client-side session encryption, cloud infrastructure, and 24/7 AI monitoring.
+5. NEVER reveal secret credentials, database keys, or internal private tokens.
+6. Format your response cleanly with clear paragraphs and bullet points if needed. Do not use Markdown formatting that renders poorly in plain email (prefer clean plain text or basic bullet points).
+7. Close with:
+Warm regards,
+AS Cloud AI Support Team
+support: tanuqna@proton.me
+web: asllm.vercel.app`;
+
+  try {
+    const apiKey = getNimKey();
+    const resp = await fetch("https://integrate.api.nvidia.com/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "Authorization": `Bearer ${apiKey}`,
+        "Content-Type": "application/json"
+      },
+      signal: AbortSignal.timeout(20000),
+      body: JSON.stringify({
+        model: "nvidia/nemotron-3.5-bolt-e4b",
+        messages: [
+          { role: "system", content: systemPrompt },
+          { role: "user", content: `Sender: ${name} <${senderEmail || "user@domain.com"}>\n\n${userText || "User requested general support."}` }
+        ],
+        temperature: 0.6,
+        max_tokens: 1024,
+        stream: false
+      })
+    });
+
+    if (resp.ok) {
+      const data = await resp.json();
+      const aiContent = data.choices?.[0]?.message?.content?.trim();
+      if (aiContent && aiContent.length > 20) {
+        return aiContent;
+      }
+    } else {
+      console.warn(`[NIM Support AI] HTTP ${resp.status}: ${await resp.text()}`);
+    }
+  } catch (err) {
+    console.error("[NIM Support AI Error]", err.message);
+  }
+
+  return fallbackSupportReply({ name, subject, userQuery });
+}
+
+let isSupportPolling = false;
+async function pollSupportEmails() {
+  if (isSupportPolling) return;
+  isSupportPolling = true;
+
+  try {
+    const listRes = await execProtonCli(["--profile", "support", "mail", "messages", "list", "--unread", "--output", "json"]);
+    let data = null;
+    try {
+      data = JSON.parse(listRes.stdout);
+    } catch (_) {}
+
+    const messages = data?.messages || [];
+    for (const msg of messages) {
+      const fromAddr = (msg.from_address || "").toLowerCase();
+      // Skip system notifications or self emails
+      if (fromAddr.includes("notify.proton.me") || fromAddr.includes("no-reply") || fromAddr.includes("tanuqna@proton.me")) {
+        try {
+          await execProtonCli(["--profile", "support", "mail", "messages", "mark", "read", msg.id]);
+        } catch (_) {}
+        continue;
+      }
+
+      console.log(`[Support AI] Incoming support email from ${fromAddr}: "${msg.subject}" (ID: ${msg.id})`);
+
+      // 1. Fetch full message body (try plaintext render first, fallback to json body)
+      let bodyText = "";
+      let senderName = msg.from_name || "";
+
+      try {
+        const textRes = await execProtonCli(["--profile", "support", "mail", "messages", "get", msg.id, "--body-only", "--render", "text"]);
+        if (textRes.stdout && textRes.stdout.trim().length > 0) {
+          bodyText = textRes.stdout.trim();
+        }
+      } catch (_) {}
+
+      if (!bodyText) {
+        try {
+          const jsonRes = await execProtonCli(["--profile", "support", "-o", "json", "mail", "messages", "get", msg.id]);
+          const fullMsg = JSON.parse(jsonRes.stdout);
+          if (fullMsg.body) {
+            bodyText = stripHtmlAndDecode(fullMsg.body);
+          }
+          if (fullMsg.from?.Name && !senderName) {
+            senderName = fullMsg.from.Name;
+          }
+        } catch (e) {
+          console.warn(`[Support AI] Could not fetch body for ${msg.id}:`, e.message);
+        }
+      }
+
+      console.log(`[Support AI] Parsed body (${bodyText.length} chars) for ${fromAddr}`);
+
+      // 2. Generate customized AI response via NVIDIA NIM API
+      const replySubject = msg.subject && msg.subject.toLowerCase().startsWith("re:")
+        ? msg.subject
+        : `Re: ${msg.subject || "Support Inquiry"}`;
+
+      const replyBody = await generateAISupportReplyWithNIM({
+        senderName,
+        senderEmail: fromAddr,
+        subject: msg.subject,
+        userQuery: bodyText,
+      });
+
+      // 3. Send response back
+      try {
+        await sendProtonEmail({
+          profile: "support",
+          to: fromAddr,
+          subject: replySubject,
+          body: replyBody,
+        });
+        console.log(`[Support AI] Dispatched NVIDIA NIM AI reply to ${fromAddr}`);
+      } catch (sendErr) {
+        console.error(`[Support AI] Failed to send reply to ${fromAddr}:`, sendErr.message);
+      }
+
+      // 4. Mark original message read
+      try {
+        await execProtonCli(["--profile", "support", "mail", "messages", "mark", "read", msg.id]);
+      } catch (_) {}
+    }
+  } catch (err) {
+    // Silent catch for transient polling cycles
+  } finally {
+    isSupportPolling = false;
+  }
+}
+
+app.post("/api/support/send", async (req, res) => {
+  if (process.env.ENABLE_PROTON_SUPPORT !== "true") {
+    return res.status(503).json({
+      success: false,
+      status: "temporarily_unavailable",
+      message: "Support email is temporarily unavailable.",
+    });
+  }
+  const { fromEmail, name, subject, message } = req.body || {};
+  if (!fromEmail || !message) {
+    return res.status(400).json({ success: false, error: "Missing sender email or message text" });
+  }
+
+  const cleanFrom = fromEmail.trim().toLowerCase();
+  const cleanSubject = subject ? subject.trim() : "Support Inquiry";
+  const cleanName = name ? name.trim() : "Member";
+
+  // 1. Forward copy to support mailbox
+  try {
+    await sendProtonEmail({
+      profile: "support",
+      to: "tanuqna@proton.me",
+      subject: `[Web Support Ticket] ${cleanSubject} (from ${cleanFrom})`,
+      body: `Support message received via web portal:\n\nSender: ${cleanName} <${cleanFrom}>\nSubject: ${cleanSubject}\nDate: ${new Date().toISOString()}\n\nMessage:\n${message}`,
+    });
+  } catch (_) {}
+
+  // 2. Generate and dispatch instant AI support reply via NVIDIA NIM
+  const aiReply = await generateAISupportReplyWithNIM({
+    senderName: cleanName,
+    senderEmail: cleanFrom,
+    subject: cleanSubject,
+    userQuery: message,
+  });
+
+  try {
+    await sendProtonEmail({
+      profile: "support",
+      to: cleanFrom,
+      subject: `Re: ${cleanSubject}`,
+      body: aiReply,
+    });
+    console.log(`[Support AI Web Ticket] Sent instant AI reply to ${cleanFrom}`);
+    return res.json({ success: true, message: "Support ticket received. An AI response has been sent to your email!" });
+  } catch (err) {
+    console.error(`[Support AI Web Ticket] Error replying to ${cleanFrom}:`, err.message);
+    return res.json({ success: true, message: "Support ticket received by tanuqna@proton.me" });
+  }
+});
+
+function generateOtpEmailHtml({ code, username, to }) {
+  const cleanUser = username ? '@' + username : 'Member';
+  const loginUrl = `https://asllm.vercel.app/?action=verify_code&email=${encodeURIComponent(to)}&code=${encodeURIComponent(code)}`;
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Your AS Cloud Verification Code</title>
+</head>
+<body style="margin:0;padding:0;background-color:#090d16;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#e2e8f0;">
+  <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="background-color:#090d16;padding:40px 16px;">
+    <tr>
+      <td align="center">
+        <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="max-width:540px;background:#131a29;border:1px solid #1e293b;border-radius:16px;overflow:hidden;box-shadow:0 20px 40px rgba(0,0,0,0.5);">
+          
+          <!-- Top Gradient Accent -->
+          <tr>
+            <td height="4" style="background:linear-gradient(90deg, #38bdf8 0%, #6366f1 50%, #a855f7 100%);"></td>
+          </tr>
+
+          <!-- Header / Branding -->
+          <tr>
+            <td style="padding:32px 36px 20px 36px;text-align:center;">
+              <table role="presentation" border="0" cellspacing="0" cellpadding="0" align="center">
+                <tr>
+                  <td style="background:rgba(56,189,248,0.1);border:1px solid rgba(56,189,248,0.25);border-radius:12px;padding:10px 18px;text-align:center;">
+                    <span style="font-size:18px;font-weight:800;letter-spacing:1.5px;color:#38bdf8;text-transform:uppercase;">AS CLOUD</span>
+                    <span style="display:inline-block;margin-left:8px;background:#0284c7;color:#ffffff;font-size:10px;font-weight:700;padding:2px 8px;border-radius:10px;letter-spacing:0.5px;vertical-align:middle;">VERIFY</span>
+                  </td>
+                </tr>
+              </table>
+              <h1 style="margin:20px 0 6px 0;font-size:22px;font-weight:700;color:#ffffff;letter-spacing:-0.3px;">Authentication Code</h1>
+              <p style="margin:0;font-size:14px;color:#94a3b8;">Use this single-use code to sign in to your account</p>
+            </td>
+          </tr>
+
+          <!-- Divider -->
+          <tr>
+            <td style="padding:0 36px;"><div style="height:1px;background:#1e293b;"></div></td>
+          </tr>
+
+          <!-- Content Body -->
+          <tr>
+            <td style="padding:28px 36px 20px 36px;">
+              <p style="margin:0 0 16px 0;font-size:15px;line-height:22px;color:#cbd5e1;">
+                Hello <strong style="color:#ffffff;">${cleanUser}</strong>,
+              </p>
+              <p style="margin:0 0 24px 0;font-size:14px;line-height:22px;color:#94a3b8;">
+                We received a request to log in to <strong>AS Cloud</strong> using this email address. Enter the verification code below on the login screen:
+              </p>
+
+              <!-- Prominent OTP Code Box -->
+              <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0">
+                <tr>
+                  <td align="center" style="background:#0b1120;border:2px dashed #0284c7;border-radius:12px;padding:22px 16px;text-align:center;">
+                    <div style="font-size:11px;font-weight:700;color:#38bdf8;letter-spacing:1px;text-transform:uppercase;margin-bottom:8px;">Your One-Time Passcode</div>
+                    <div style="font-family:'SF Mono',Consolas,Menlo,'Courier New',monospace;font-size:36px;font-weight:800;letter-spacing:12px;color:#38bdf8;user-select:all;-webkit-user-select:all;cursor:pointer;">
+                      ${code}
+                    </div>
+                    <div style="font-size:12px;color:#64748b;margin-top:8px;">(Tap or double-click to select and copy)</div>
+                  </td>
+                </tr>
+              </table>
+
+              <!-- One-Click Auto-Fill Action Button -->
+              <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="margin:24px 0 12px 0;">
+                <tr>
+                  <td align="center">
+                    <a href="${loginUrl}" target="_blank" style="display:inline-block;width:100%;max-width:320px;background:linear-gradient(135deg, #0284c7 0%, #4f46e5 100%);color:#ffffff;text-decoration:none;padding:14px 20px;font-size:14px;font-weight:700;border-radius:10px;text-align:center;box-shadow:0 4px 14px rgba(2,132,199,0.35);letter-spacing:0.3px;box-sizing:border-box;">
+                      Auto-Fill & Verify in Browser &rarr;
+                    </a>
+                  </td>
+                </tr>
+              </table>
+
+              <!-- Expiry & Security Notice -->
+              <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="margin-top:20px;background:rgba(30,41,59,0.5);border:1px solid #1e293b;border-radius:10px;padding:14px 16px;">
+                <tr>
+                  <td style="font-size:13px;line-height:20px;color:#94a3b8;">
+                    <div style="color:#f59e0b;font-weight:600;margin-bottom:4px;">⏱ Valid for 10 minutes</div>
+                    If you did not request this code, you can safely ignore this email. No changes have been made to your AS Cloud account.
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+
+          <!-- Footer -->
+          <tr>
+            <td style="padding:20px 36px 32px 36px;background:#0d131f;border-top:1px solid #1e293b;text-align:center;">
+              <p style="margin:0 0 6px 0;font-size:12px;color:#64748b;letter-spacing:0.5px;">
+                AS CLOUD &bull; ZERO-KNOWLEDGE ARCHITECTURE
+              </p>
+              <p style="margin:0;font-size:12px;color:#475569;">
+                Support Email: <span style="color:#f87171;font-weight:600;">Temporarily Unavailable</span>
+              </p>
+            </td>
+          </tr>
+
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+}
+
+app.post("/api/email/send_verification", async (req, res) => {
+  const { to, code, username } = req.body || {};
+  if (!to || !code) {
+    return res.status(400).json({ success: false, error: "Missing recipient email or verification code" });
+  }
+
+  const cleanEmail = to.trim().toLowerCase();
+  const subject = `Your AS Cloud Verification Code: ${code}`;
+  const htmlBody = generateOtpEmailHtml({ code, username, to: cleanEmail });
+
+  try {
+    await sendGmailEmail({
+      to: cleanEmail,
+      subject,
+      body: htmlBody,
+      isHtml: true,
+    });
+    console.log(`[Email Verification] Gmail HTML OTP ${code} sent to ${cleanEmail}`);
+    res.json({ success: true, message: "Verification code sent via Gmail" });
+  } catch (err) {
+    console.error(`[Email Verification] Gmail send failed for ${cleanEmail}:`, err.message);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post("/api/email/log_attempt", async (req, res) => {
+  const { username, method, status, ip, userAgent, time } = req.body || {};
+  const timestamp = time || new Date().toISOString();
+  const subject = `[Security Alert] AS Cloud Login: @${username || 'unknown'} (${(status || 'ATTEMPT').toUpperCase()})`;
+  const body = `====================================================\nAS CLOUD SECURITY AUDIT LOG\n====================================================\nEvent:         User Authentication Attempt\nAccount:       @${username || 'unknown'}\nMethod:        ${method || 'Standard'}\nStatus:        ${status || 'UNKNOWN'}\nIP Address:    ${ip || 'Unknown'}\nTimestamp:     ${timestamp}\nUser-Agent:    ${userAgent || 'Unknown'}\n====================================================`;
+
+  const alertTarget = (process.env.SECURITY_ALERT_EMAIL || process.env.GMAIL_USER || "").trim();
+  if (!alertTarget) {
+    return res.status(200).json({ success: true, skipped: true });
+  }
+
+  try {
+    await sendGmailEmail({
+      to: alertTarget,
+      subject,
+      body,
+    });
+    console.log(`[Security Audit Log] Dispatched Gmail login alert for @${username} (${status})`);
+    res.json({ success: true });
+  } catch (err) {
+    console.error(`[Security Audit Log] Failed to send log:`, err.message);
+    res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// Server Bootstrap
+// ---------------------------------------------------------------------------
+app.listen(PORT, "0.0.0.0", async () => {
+  console.log(`[AS Relay] Server listening on http://0.0.0.0:${PORT}`);
+
+  try {
+    const { transporter } = getGmailTransporter();
+    await transporter.verify();
+    console.log("[Gmail SMTP] Authenticated and ready to dispatch verification OTPs.");
+  } catch (gmailErr) {
+    console.warn("[Gmail SMTP] Verification warning:", gmailErr.message);
+  }
+
+  if (TG_SESSION && TG_API_ID && TG_API_HASH) {
+    getTelegramClient().catch(() => {});
+  } else {
+    console.log("[Telegram] Coming Soon / standby mode.");
+  }
+
+  if (process.env.ENABLE_WA_AUTH === "true") {
+    startWhatsAppRelay().catch(() => {});
+  } else {
+    console.log("[WhatsApp] Coming Soon / standby mode.");
+  }
+
+  if (process.env.ENABLE_PROTON_SUPPORT === "true") {
+    // Support Email auto-responder (Temporarily Unavailable by default)
+    setTimeout(() => {
+      pollSupportEmails();
+      setInterval(pollSupportEmails, 20000);
+      console.log("[Support AI] Support Email Auto-Responder active");
+    }, 5000);
+  } else {
+    console.log("[Support AI] Support email is marked Temporarily Unavailable.");
+  }
+});
