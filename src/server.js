@@ -9,7 +9,7 @@ import nodemailer from "nodemailer";
 import { TelegramClient, Api } from "telegram";
 import { StringSession } from "telegram/sessions/index.js";
 import { NewMessage } from "telegram/events/index.js";
-import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, Browsers } from "gifted-baileys";
+import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestWaWebVersion, fetchLatestBaileysVersion, Browsers } from "gifted-baileys";
 import giftedBtns from "gifted-btns";
 import QRCode from "qrcode";
 import pino from "pino";
@@ -539,7 +539,11 @@ async function startWhatsAppRelay() {
     }
 
     const { state, saveCreds } = await useMultiFileAuthState(waAuthDir);
-    const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: undefined }));
+    let waVer = await fetchLatestWaWebVersion().catch(() => null);
+    if (!waVer?.isLatest) {
+      waVer = await fetchLatestBaileysVersion().catch(() => null);
+    }
+    const version = waVer?.version;
     waStatus = "connecting";
 
     const sock = makeWASocket({
