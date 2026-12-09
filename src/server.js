@@ -693,13 +693,13 @@ app.get("/api/wa/qr", (req, res) => {
     return res.json({ status: waStatus, qr: currentWaQR, phone: waLinkedNumber });
   }
   if (!currentWaQR) {
-    return res.send(`<html><body style="background:#090d16;color:#fff;font-family:sans-serif;text-align:center;padding:50px;">
+    return res.send(`<html><body style="background:#000000;color:#f5f5f7;font-family:-apple-system,BlinkMacSystemFont,'Inter',sans-serif;text-align:center;padding:50px;">
       <h2>${waStatus === "online" ? "WhatsApp is connected as +" + waLinkedNumber : "QR Code is not ready yet (" + waStatus + ")"}</h2>
       <p>Refresh in a few seconds...</p>
       <script>setTimeout(() => location.reload(), 3000);</script>
     </body></html>`);
   }
-  res.send(`<html><body style="background:#090d16;color:#fff;font-family:sans-serif;text-align:center;padding:40px;">
+  res.send(`<html><body style="background:#000000;color:#f5f5f7;font-family:-apple-system,BlinkMacSystemFont,'Inter',sans-serif;text-align:center;padding:40px;">
     <h2>Scan to Link WhatsApp (AS Cloud)</h2>
     <div style="background:#fff;padding:16px;display:inline-block;border-radius:12px;margin:20px 0;">
       <img src="${currentWaQR}" width="320" height="320" style="display:block;" />
@@ -1085,78 +1085,78 @@ function generateOtpEmailHtml({ code, username, to }) {
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Your AS Cloud Verification Code</title>
 </head>
-<body style="margin:0;padding:0;background-color:#090d16;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#e2e8f0;">
-  <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="background-color:#090d16;padding:40px 16px;">
+<body style="margin:0;padding:0;background-color:#000000;font-family:-apple-system,BlinkMacSystemFont,'SF Pro Display','Inter','Segoe UI',Roboto,Helvetica,Arial,sans-serif;color:#f5f5f7;-webkit-font-smoothing:antialiased;">
+  <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="background-color:#000000;padding:36px 14px;">
     <tr>
       <td align="center">
-        <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="max-width:540px;background:#131a29;border:1px solid #1e293b;border-radius:16px;overflow:hidden;box-shadow:0 20px 40px rgba(0,0,0,0.5);">
-          
-          <!-- Top Gradient Accent -->
+        <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="max-width:500px;background:#0a0a0c;border:1px solid #1f1f24;border-radius:20px;overflow:hidden;">
+
+          <!-- Subtle Top Hairline -->
           <tr>
-            <td height="4" style="background:linear-gradient(90deg, #38bdf8 0%, #6366f1 50%, #a855f7 100%);"></td>
+            <td height="1" style="background:#27272a;"></td>
           </tr>
 
           <!-- Header / Branding -->
           <tr>
-            <td style="padding:32px 36px 20px 36px;text-align:center;">
+            <td style="padding:32px 28px 18px 28px;text-align:center;">
               <table role="presentation" border="0" cellspacing="0" cellpadding="0" align="center">
                 <tr>
-                  <td style="background:rgba(56,189,248,0.1);border:1px solid rgba(56,189,248,0.25);border-radius:12px;padding:10px 18px;text-align:center;">
-                    <span style="font-size:18px;font-weight:800;letter-spacing:1.5px;color:#38bdf8;text-transform:uppercase;">AS CLOUD</span>
-                    <span style="display:inline-block;margin-left:8px;background:#0284c7;color:#ffffff;font-size:10px;font-weight:700;padding:2px 8px;border-radius:10px;letter-spacing:0.5px;vertical-align:middle;">VERIFY</span>
+                  <td style="background:#141417;border:1px solid #27272a;border-radius:999px;padding:7px 16px;text-align:center;">
+                    <span style="font-size:12px;font-weight:700;letter-spacing:1.8px;color:#ffffff;text-transform:uppercase;">AS CLOUD</span>
+                    <span style="display:inline-block;margin-left:8px;background:#ffffff;color:#000000;font-size:9px;font-weight:800;padding:2px 7px;border-radius:999px;letter-spacing:0.6px;vertical-align:middle;">VERIFY</span>
                   </td>
                 </tr>
               </table>
-              <h1 style="margin:20px 0 6px 0;font-size:22px;font-weight:700;color:#ffffff;letter-spacing:-0.3px;">Authentication Code</h1>
-              <p style="margin:0;font-size:14px;color:#94a3b8;">Use this single-use code to sign in to your account</p>
+              <h1 style="margin:22px 0 6px 0;font-size:22px;font-weight:700;color:#ffffff;letter-spacing:-0.4px;">Verification Code</h1>
+              <p style="margin:0;font-size:13px;color:#8e8e93;">Single-use code to sign in to your account</p>
             </td>
           </tr>
 
           <!-- Divider -->
           <tr>
-            <td style="padding:0 36px;"><div style="height:1px;background:#1e293b;"></div></td>
+            <td style="padding:0 28px;"><div style="height:1px;background:#1c1c20;"></div></td>
           </tr>
 
           <!-- Content Body -->
           <tr>
-            <td style="padding:28px 36px 20px 36px;">
-              <p style="margin:0 0 16px 0;font-size:15px;line-height:22px;color:#cbd5e1;">
+            <td style="padding:26px 28px 20px 28px;">
+              <p style="margin:0 0 12px 0;font-size:14px;line-height:22px;color:#d4d4d8;">
                 Hello <strong style="color:#ffffff;">${cleanUser}</strong>,
               </p>
-              <p style="margin:0 0 24px 0;font-size:14px;line-height:22px;color:#94a3b8;">
-                We received a request to log in to <strong>AS Cloud</strong> using this email address. Enter the verification code below on the login screen:
+              <p style="margin:0 0 22px 0;font-size:14px;line-height:22px;color:#8e8e93;">
+                Enter this verification code on <strong style="color:#f5f5f7;">AS Cloud</strong> to complete sign-in:
               </p>
 
-              <!-- Prominent OTP Code Box -->
+              <!-- Minimalist Black OTP Code Box -->
               <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0">
                 <tr>
-                  <td align="center" style="background:#0b1120;border:2px dashed #0284c7;border-radius:12px;padding:22px 16px;text-align:center;">
-                    <div style="font-size:11px;font-weight:700;color:#38bdf8;letter-spacing:1px;text-transform:uppercase;margin-bottom:8px;">Your One-Time Passcode</div>
-                    <div style="font-family:'SF Mono',Consolas,Menlo,'Courier New',monospace;font-size:36px;font-weight:800;letter-spacing:12px;color:#38bdf8;user-select:all;-webkit-user-select:all;cursor:pointer;">
+                  <td align="center" style="background:#000000;border:1px solid #27272a;border-radius:16px;padding:22px 14px;text-align:center;">
+                    <div style="font-size:10px;font-weight:700;color:#71717a;letter-spacing:1.4px;text-transform:uppercase;margin-bottom:10px;">One-Time Passcode</div>
+                    <div style="font-family:'SF Mono',Consolas,Menlo,'Courier New',monospace;font-size:34px;font-weight:700;letter-spacing:10px;color:#ffffff;user-select:all;-webkit-user-select:all;cursor:pointer;">
                       ${code}
                     </div>
-                    <div style="font-size:12px;color:#64748b;margin-top:8px;">(Tap or double-click to select and copy)</div>
+                    <div style="font-size:11px;color:#52525b;margin-top:10px;">Tap or double-click code to copy</div>
                   </td>
                 </tr>
               </table>
 
-              <!-- One-Click Auto-Fill Action Button -->
-              <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="margin:24px 0 12px 0;">
+              <!-- Minimalist High-Contrast Action Button -->
+              <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="margin:22px 0 10px 0;">
                 <tr>
                   <td align="center">
-                    <a href="${loginUrl}" target="_blank" style="display:inline-block;width:100%;max-width:320px;background:linear-gradient(135deg, #0284c7 0%, #4f46e5 100%);color:#ffffff;text-decoration:none;padding:14px 20px;font-size:14px;font-weight:700;border-radius:10px;text-align:center;box-shadow:0 4px 14px rgba(2,132,199,0.35);letter-spacing:0.3px;box-sizing:border-box;">
-                      Auto-Fill & Verify in Browser &rarr;
+                    <a href="${loginUrl}" target="_blank" style="display:inline-block;width:100%;max-width:300px;background:#ffffff;color:#000000;text-decoration:none;padding:13px 20px;font-size:14px;font-weight:700;border-radius:999px;text-align:center;letter-spacing:-0.1px;box-sizing:border-box;">
+                      Verify in Browser &rarr;
                     </a>
                   </td>
                 </tr>
               </table>
 
               <!-- Expiry & Security Notice -->
-              <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="margin-top:20px;background:rgba(30,41,59,0.5);border:1px solid #1e293b;border-radius:10px;padding:14px 16px;">
+              <table role="presentation" width="100%" border="0" cellspacing="0" cellpadding="0" style="margin-top:20px;background:#111114;border:1px solid #1c1c20;border-radius:12px;padding:14px 16px;">
                 <tr>
-                  <td style="font-size:13px;line-height:20px;color:#94a3b8;">
-                    <div style="color:#f59e0b;font-weight:600;margin-bottom:4px;">⏱ Valid for 10 minutes</div>
-                    If you did not request this code, you can safely ignore this email. No changes have been made to your AS Cloud account.
+                  <td style="font-size:12px;line-height:19px;color:#8e8e93;">
+                    <div style="color:#ffffff;font-weight:600;margin-bottom:4px;">Valid for 10 minutes</div>
+                    If you did not request this code, you can safely ignore this email.
                   </td>
                 </tr>
               </table>
@@ -1165,12 +1165,12 @@ function generateOtpEmailHtml({ code, username, to }) {
 
           <!-- Footer -->
           <tr>
-            <td style="padding:20px 36px 32px 36px;background:#0d131f;border-top:1px solid #1e293b;text-align:center;">
-              <p style="margin:0 0 6px 0;font-size:12px;color:#64748b;letter-spacing:0.5px;">
+            <td style="padding:18px 28px 28px 28px;background:#060608;border-top:1px solid #18181b;text-align:center;">
+              <p style="margin:0 0 6px 0;font-size:11px;color:#71717a;letter-spacing:0.8px;">
                 AS CLOUD &bull; ZERO-KNOWLEDGE ARCHITECTURE
               </p>
-              <p style="margin:0;font-size:12px;color:#475569;">
-                Support Email: <span style="color:#f87171;font-weight:600;">Temporarily Unavailable</span>
+              <p style="margin:0;font-size:11px;color:#52525b;">
+                Support Email: <span style="color:#a1a1aa;font-weight:600;">Temporarily Unavailable</span>
               </p>
             </td>
           </tr>
