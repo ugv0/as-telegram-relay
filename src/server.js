@@ -9,8 +9,7 @@ import nodemailer from "nodemailer";
 import { TelegramClient, Api } from "telegram";
 import { StringSession } from "telegram/sessions/index.js";
 import { NewMessage } from "telegram/events/index.js";
-import { makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestWaWebVersion, fetchLatestBaileysVersion, Browsers } from "gifted-baileys";
-import giftedBtns from "gifted-btns";
+import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestWaWebVersion, fetchLatestBaileysVersion, Browsers } from "@whiskeysockets/baileys";
 import QRCode from "qrcode";
 import pino from "pino";
 import { loadEncryptedVault } from "../scripts/vault.mjs";
@@ -26,7 +25,6 @@ const TG_CHANNEL = process.env.TELEGRAM_CHANNEL_ID || "";
 const TG_BOT_USERNAME = process.env.TELEGRAM_BOT_USERNAME || "Seven1tel_Number_Bot";
 const TG_MUSIC_BOT_USERNAME = process.env.TELEGRAM_MUSIC_BOT || "MusicsHuntersbot";
 
-const { sendInteractiveMessage } = giftedBtns;
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: "15mb" }));
