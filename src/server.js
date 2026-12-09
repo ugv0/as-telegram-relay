@@ -543,7 +543,12 @@ async function startWhatsAppRelay() {
         const loggedOut = reason === DisconnectReason.loggedOut;
         waStatus = loggedOut ? "logged_out" : "disconnected";
         console.log(`[WhatsApp] Connection closed (reason: ${reason}, loggedOut: ${loggedOut})`);
-        if (!loggedOut) {
+        if (loggedOut) {
+          currentWaQR = null;
+          waLinkedNumber = "";
+          try { fs.rmSync(waAuthDir, { recursive: true, force: true }); } catch (_) {}
+          setTimeout(startWhatsAppRelay, 2000);
+        } else {
           setTimeout(startWhatsAppRelay, 4000);
         }
       }
@@ -688,28 +693,69 @@ app.get("/api/wa/status", (req, res) => {
   });
 });
 
-app.get("/api/wa/qr", (req, res) => {
+app.post("/api/wa/send_otp", async (req, res) => {
+  const { phone, code } = req.body || {};
+  const cleanPhone = String(phone || "").replace(/[^0-9]/g, "");
+  const cleanCode = String(code || "").trim();
+  if (!cleanPhone || !cleanCode) {
+    return res.status(400).json({ success: false, error: "Missing phone number or verification code." });
+  }
+  if (!waSock || waStatus !== "online") {
+    return res.status(503).json({ success: false, error: `WhatsApp relay is currently ${waStatus}. Please scan QR code first.` });
+  }
+
+  try {
+    let targetJid = `${cleanPhone}@s.whatsapp.net`;
+    try {
+      const checkRes = await waSock.onWhatsApp(cleanPhone);
+      const first = Array.isArray(checkRes) ? checkRes[0] : checkRes;
+      if (first && first.exists === false) {
+        return res.status(400).json({ success: false, error: "This phone number is not registered on WhatsApp." });
+      }
+      if (first?.jid) targetJid = first.jid;
+    } catch (_) {}
+
+    const otpText = `*AS Cloud Verification Code*\n\nYour single-use verification code is: *${cleanCode}*\n\nValid for 10 minutes. Do not share this code with anyone.`;
+    const sent = await waSock.sendMessage(targetJid, { text: otpText });
+    console.log(`[WhatsApp OTP] Sent code ${cleanCode} to +${cleanPhone} (${targetJid})`);
+    return res.json({ success: true, jid: targetJid, messageId: sent?.key?.id || null });
+  } catch (err) {
+    console.error(`[WhatsApp OTP] Send failed for +${cleanPhone}:`, err.message);
+    return res.status(500).json({ success: false, error: err.message || "Failed to send WhatsApp OTP." });
+  }
+});
+
+app.get("/api/wa/qr", async (req, res) => {
+  if (req.query.fresh === "1") {
+    try { await waSock?.logout?.(); } catch (_) {}
+    currentWaQR = null;
+    waLinkedNumber = "";
+    waStatus = "connecting";
+    try { fs.rmSync(waAuthDir, { recursive: true, force: true }); } catch (_) {}
+    setTimeout(startWhatsAppRelay, 400);
+  }
   if (req.query.format === "json") {
     return res.json({ status: waStatus, qr: currentWaQR, phone: waLinkedNumber });
   }
   if (!currentWaQR) {
     return res.send(`<html><body style="background:#000000;color:#f5f5f7;font-family:-apple-system,BlinkMacSystemFont,'Inter',sans-serif;text-align:center;padding:50px;">
-      <h2>${waStatus === "online" ? "WhatsApp is connected as +" + waLinkedNumber : "QR Code is not ready yet (" + waStatus + ")"}</h2>
-      <p>Refresh in a few seconds...</p>
-      <script>setTimeout(() => location.reload(), 3000);</script>
+      <h2>${waStatus === "online" ? "WhatsApp is linked as +" + waLinkedNumber : "QR Code is preparing (" + waStatus + ")..."}</h2>
+      ${waStatus === "online"
+        ? '<p style="color:#8e8e93;margin:14px 0 22px;">Your linked account is ready to send OTPs.</p><a href="/api/wa/qr?fresh=1" style="display:inline-block;padding:10px 18px;border-radius:999px;background:#ffffff;color:#000000;text-decoration:none;font-weight:700;font-size:14px;">Link Different Account (New QR)</a>'
+        : '<p style="color:#8e8e93;">Refreshing in 2 seconds...</p><script>setTimeout(() => location.replace("/api/wa/qr"), 2000);</script>'}
     </body></html>`);
   }
   res.send(`<html><body style="background:#000000;color:#f5f5f7;font-family:-apple-system,BlinkMacSystemFont,'Inter',sans-serif;text-align:center;padding:40px;">
     <h2>Scan to Link WhatsApp (AS Cloud)</h2>
-    <div style="background:#fff;padding:16px;display:inline-block;border-radius:12px;margin:20px 0;">
-      <img src="${currentWaQR}" width="320" height="320" style="display:block;" />
+    <div style="background:#fff;padding:16px;display:inline-block;border-radius:16px;margin:20px 0;">
+      <img src="${currentWaQR}" width="300" height="300" style="display:block;" />
     </div>
-    <p style="color:#94a3b8;">Open WhatsApp &rarr; Linked Devices &rarr; Link a Device</p>
+    <p style="color:#8e8e93;">Open WhatsApp &rarr; Linked Devices &rarr; Link a Device</p>
     <script>
       setInterval(async () => {
         const r = await fetch('/api/wa/status');
         const d = await r.json();
-        if (d.status === 'online') location.reload();
+        if (d.status === 'online') location.replace('/api/wa/qr');
       }, 2000);
     </script>
   </body></html>`);
@@ -1253,10 +1299,10 @@ app.listen(PORT, "0.0.0.0", async () => {
     console.log("[Telegram] Coming Soon / standby mode.");
   }
 
-  if (process.env.ENABLE_WA_AUTH === "true") {
+  if (process.env.ENABLE_WA_AUTH !== "false") {
     startWhatsAppRelay().catch(() => {});
   } else {
-    console.log("[WhatsApp] Coming Soon / standby mode.");
+    console.log("[WhatsApp] Disabled via ENABLE_WA_AUTH=false.");
   }
 
   if (process.env.ENABLE_PROTON_SUPPORT === "true") {

@@ -23,6 +23,7 @@ jobs:
     env:
       HOST: "0.0.0.0"
       PORT: "8000"
+      ENABLE_WA_AUTH: "true"
       RESTART_INTERVAL_SECONDS: "18000"
       GH_PAT: ${{ secrets.GH_PAT }}
       RELAY_MASTER_KEY: ${{ secrets.RELAY_MASTER_KEY }}
