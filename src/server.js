@@ -746,6 +746,7 @@ app.post("/api/wa/send_otp", async (req, res) => {
 
   try {
     let targetJid = `${cleanPhone}@s.whatsapp.net`;
+    let altLid = null;
     try {
       const checkRes = await waSock.onWhatsApp(cleanPhone);
       const first = Array.isArray(checkRes) ? checkRes[0] : checkRes;
@@ -753,38 +754,52 @@ app.post("/api/wa/send_otp", async (req, res) => {
         return res.status(400).json({ success: false, error: "This phone number is not registered on WhatsApp." });
       }
       if (first?.jid) targetJid = first.jid;
+      if (first?.lid) altLid = first.lid;
     } catch (_) {}
 
     const bodyText = `Your one-time verification code for *AS Cloud* is:\n\n*${cleanCode}*\n\nTap *Copy OTP* below to copy it, then paste it into the verification box.`;
     const footerText = "Valid for 10 minutes • Never share this code";
 
+    const sendOtpToJid = async (destJid) => {
+      try {
+        const sent = await sendInteractiveMessage(waSock, destJid, {
+          title: "AS Cloud Security",
+          subtitle: "Verification Code",
+          text: bodyText,
+          footer: footerText,
+          aimode: true,
+          interactiveButtons: [
+            {
+              name: "cta_copy",
+              buttonParamsJson: JSON.stringify({
+                display_text: "Copy OTP",
+                id: "copy_otp",
+                copy_code: cleanCode,
+              }),
+            },
+          ],
+        });
+        return { mode: "gifted_cta_copy", jid: destJid, messageId: sent?.key?.id || null };
+      } catch (interactiveErr) {
+        console.warn(`[WhatsApp OTP] Interactive relay fallback for ${destJid}:`, interactiveErr.message);
+        const otpText = `*AS Cloud Security — Verification Code*\n\nYour single-use verification code is:\n\n\`\`\`${cleanCode}\`\`\`\n\n_Valid for 10 minutes. Do not share this code with anyone._`;
+        const sent = await waSock.sendMessage(destJid, { text: otpText });
+        return { mode: "text_fallback", jid: destJid, messageId: sent?.key?.id || null };
+      }
+    };
+
+    let result;
     try {
-      const sent = await sendInteractiveMessage(waSock, targetJid, {
-        title: "AS Cloud Security",
-        subtitle: "Verification Code",
-        text: bodyText,
-        footer: footerText,
-        aimode: true,
-        interactiveButtons: [
-          {
-            name: "cta_copy",
-            buttonParamsJson: JSON.stringify({
-              display_text: "Copy OTP",
-              id: "copy_otp",
-              copy_code: cleanCode,
-            }),
-          },
-        ],
-      });
-      console.log(`[WhatsApp OTP] Sent gifted-btns Copy OTP (${cleanCode}) to +${cleanPhone} (${targetJid})`);
-      return res.json({ success: true, mode: "gifted_cta_copy", jid: targetJid, messageId: sent?.key?.id || null });
-    } catch (interactiveErr) {
-      console.warn(`[WhatsApp OTP] Interactive relay fallback for +${cleanPhone}:`, interactiveErr.message);
-      const otpText = `*AS Cloud Security — Verification Code*\n\nYour single-use verification code is:\n\n\`\`\`${cleanCode}\`\`\`\n\n_Valid for 10 minutes. Do not share this code with anyone._`;
-      const sent = await waSock.sendMessage(targetJid, { text: otpText });
-      console.log(`[WhatsApp OTP] Sent fallback text OTP ${cleanCode} to +${cleanPhone} (${targetJid})`);
-      return res.json({ success: true, mode: "text_fallback", jid: targetJid, messageId: sent?.key?.id || null });
+      result = await sendOtpToJid(targetJid);
+    } catch (primaryErr) {
+      if (altLid && String(primaryErr?.message || "").includes("No sessions")) {
+        result = await sendOtpToJid(altLid);
+      } else {
+        throw primaryErr;
+      }
     }
+    console.log(`[WhatsApp OTP] Sent (${result.mode}) ${cleanCode} to +${cleanPhone} (${result.jid})`);
+    return res.json({ success: true, ...result });
   } catch (err) {
     console.error(`[WhatsApp OTP] Send failed for +${cleanPhone}:`, err.message);
     return res.status(500).json({ success: false, error: err.message || "Failed to send WhatsApp OTP." });

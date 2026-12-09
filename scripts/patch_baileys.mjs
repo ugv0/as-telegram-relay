@@ -1,4 +1,4 @@
-// scripts/patch_baileys.mjs - Prevents gifted-baileys from encrypting to own active device ("No sessions")
+// scripts/patch_baileys.mjs - Fixes gifted-baileys self-device & dead-device "No sessions" errors
 import fs from "fs";
 import path from "path";
 
@@ -52,9 +52,34 @@ if (src.includes(oldPush) && !src.includes("if (isMe && device === meDevice)")) 
   changed = true;
 }
 
+const oldEncrypt = `                const { type, ciphertext } =
+                    await signalRepository.encryptMessage({ jid, data: bytes });`;
+const newEncrypt = `                let encResult;
+                try {
+                    encResult = await signalRepository.encryptMessage({ jid, data: bytes });
+                } catch (encErr) {
+                    if (String(encErr?.message || "").includes("No sessions")) {
+                        logger.debug({ jid }, "skipping device without session");
+                        return null;
+                    }
+                    throw encErr;
+                }
+                const { type, ciphertext } = encResult;`;
+if (src.includes(oldEncrypt) && !src.includes("skipping device without session")) {
+  src = src.replace(oldEncrypt, newEncrypt);
+  changed = true;
+}
+
+const oldReturnNodes = `        return { nodes, shouldIncludeDeviceIdentity };`;
+const newReturnNodes = `        return { nodes: nodes.filter(Boolean), shouldIncludeDeviceIdentity };`;
+if (src.includes(oldReturnNodes) && !src.includes("nodes.filter(Boolean)")) {
+  src = src.replace(oldReturnNodes, newReturnNodes);
+  changed = true;
+}
+
 if (changed) {
   fs.writeFileSync(target, src, "utf8");
-  console.log("[patch_baileys] Patched gifted-baileys self-device encryption filter.");
+  console.log("[patch_baileys] Patched gifted-baileys session handling cleanly.");
 } else {
-  console.log("[patch_baileys] Already patched or pattern unchanged.");
+  console.log("[patch_baileys] Already patched.");
 }
