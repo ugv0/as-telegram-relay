@@ -9,7 +9,7 @@ import nodemailer from "nodemailer";
 import { TelegramClient, Api } from "telegram";
 import { StringSession } from "telegram/sessions/index.js";
 import { NewMessage } from "telegram/events/index.js";
-import makeWASocket, { useMultiFileAuthState, DisconnectReason } from "@whiskeysockets/baileys";
+import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion, Browsers } from "@whiskeysockets/baileys";
 import QRCode from "qrcode";
 import pino from "pino";
 import { loadEncryptedVault } from "../scripts/vault.mjs";
@@ -512,13 +512,15 @@ async function startWhatsAppRelay() {
 
   try {
     const { state, saveCreds } = await useMultiFileAuthState(waAuthDir);
+    const { version } = await fetchLatestBaileysVersion().catch(() => ({ version: undefined }));
     waStatus = "connecting";
 
     waSock = makeWASocket({
+      ...(version ? { version } : {}),
       auth: state,
       logger: pino({ level: "silent" }),
       printQRInTerminal: false,
-      browser: ["AS Cloud Relay", "Chrome", "124.0.0"],
+      browser: Browsers.macOS("Desktop"),
     });
 
     waSock.ev.on("creds.update", saveCreds);
