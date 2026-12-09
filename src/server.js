@@ -520,7 +520,7 @@ async function startWhatsAppRelay() {
       auth: state,
       logger: pino({ level: "silent" }),
       printQRInTerminal: false,
-      browser: Browsers.macOS("Desktop"),
+      browser: Browsers.ubuntu("Chrome"),
     });
 
     waSock.ev.on("creds.update", saveCreds);
