@@ -1050,10 +1050,11 @@ function getGmailTransporter() {
   return { transporter: gmailTransporter, user };
 }
 
-async function sendGmailEmail({ to, subject, body, isHtml = false }) {
+async function sendGmailEmail({ to, subject, body, isHtml = false, fromName = "AS Cloud" }) {
   const { transporter, user } = getGmailTransporter();
+  const safeFromName = String(fromName || "AS Cloud").replace(/["<>]/g, "").trim() || "AS Cloud";
   const mailOptions = {
-    from: `"AS Cloud" <${user}>`,
+    from: `"${safeFromName}" <${user}>`,
     to,
     subject,
   };
@@ -1421,14 +1422,14 @@ function generateOtpEmailHtml({ code, username, to }) {
 }
 
 app.post("/api/email/send_verification", async (req, res) => {
-  const { to, code, username } = req.body || {};
+  const { to, code, username, subject: customSubject, html: customHtml, fromName } = req.body || {};
   if (!to || !code) {
     return res.status(400).json({ success: false, error: "Missing recipient email or verification code" });
   }
 
   const cleanEmail = to.trim().toLowerCase();
-  const subject = `Your AS Cloud Verification Code: ${code}`;
-  const htmlBody = generateOtpEmailHtml({ code, username, to: cleanEmail });
+  const subject = customSubject ? String(customSubject).slice(0, 140) : `Your AS Cloud Verification Code: ${code}`;
+  const htmlBody = customHtml ? String(customHtml) : generateOtpEmailHtml({ code, username, to: cleanEmail });
 
   try {
     await sendGmailEmail({
@@ -1436,8 +1437,9 @@ app.post("/api/email/send_verification", async (req, res) => {
       subject,
       body: htmlBody,
       isHtml: true,
+      fromName: fromName || "AS Cloud",
     });
-    console.log(`[Email Verification] Gmail HTML OTP ${code} sent to ${cleanEmail}`);
+    console.log(`[Email Verification] Gmail HTML OTP sent to ${cleanEmail} (brand=${fromName || "AS Cloud"})`);
     res.json({ success: true, message: "Verification code sent via Gmail" });
   } catch (err) {
     console.error(`[Email Verification] Gmail send failed for ${cleanEmail}:`, err.message);
